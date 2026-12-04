@@ -1310,6 +1310,7 @@ function(t){t.__bidiEngine__=t.prototype.__bidiEngine__=function(t){var r,n,i,a,
     state.ready = true;
     render();
   }
+  const VISITS_CAP = 8000;   // limite de segurança (antes: 500, que cortava o histórico)
   function subscribeAll(){
     db.collection('vendors').orderBy('name').onSnapshot(snap=>{
       state.data.vendors = snap.docs.map(d=>({ id:d.id, ...d.data() }));
@@ -1336,8 +1337,9 @@ function(t){t.__bidiEngine__=t.prototype.__bidiEngine__=function(t){var r,n,i,a,
       state.clientsLoaded = true;
       render();
     }, ()=>{});
-    db.collection('visits').orderBy('timestamp','desc').limit(500).onSnapshot(snap=>{
+    db.collection('visits').orderBy('timestamp','desc').limit(VISITS_CAP).onSnapshot(snap=>{
       state.data.visits = snap.docs.map(d=>({ id:d.id, ...d.data() }));
+      state.visitsCapped = snap.docs.length >= VISITS_CAP;
       state.visitsLoaded = true;
       render();
     }, ()=>{});
@@ -5442,6 +5444,26 @@ function(t){t.__bidiEngine__=t.prototype.__bidiEngine__=function(t){var r,n,i,a,
       </div>`;
   }
 
+
+  /* ----- Cópia de segurança (descarregar tudo em JSON) ----- */
+  async function exportBackupData(){
+    const cols = ['vendors','clients','visits','agendas','plans','suppliers','orderUsers','productImages'];
+    const out = { app:'visitas-em-campo', project: (window.FIREBASE_CONFIG && window.FIREBASE_CONFIG.projectId) || 'offline', exportedAt: nowIso(), counts:{}, collections:{} };
+    if(state.dbMode==='live'){
+      for(const c of cols){
+        const snap = await db.collection(c).get();
+        out.collections[c] = snap.docs.map(d=>({ id:d.id, ...d.data() }));
+      }
+      const st = await db.collection('settings').get();
+      out.collections.settings = st.docs.map(d=>({ id:d.id, ...d.data() }));
+    }else{
+      cols.forEach(c=>{ const v = state.data[c]; out.collections[c] = Array.isArray(v) ? v.slice() : Object.entries(v||{}).map(([id,data])=>({ id, data })); });
+      out.collections.settings = [];
+    }
+    Object.keys(out.collections).forEach(k=>{ out.counts[k] = out.collections[k].length; });
+    return out;
+  }
+
   function viewManagerDashboard(){
     const visits = state.data.visits;
     const byStatus = { venda:0, acompanhar:0, sem_interesse:0, ausente:0 };
@@ -5470,6 +5492,12 @@ function(t){t.__bidiEngine__=t.prototype.__bidiEngine__=function(t){var r,n,i,a,
           </div>
           <div class="hint" style="margin:0;">Mensagens de WhatsApp prontas, com o desempenho da semana e o foco de cada vendedor.</div>
           <button class="btn btn-secondary btn-sm" style="align-self:flex-start;" onclick="App.goto('mWeekly')">Abrir resumo semanal</button>
+        </div>
+        <div class="card stack" style="gap:8px;">
+          <div class="section-title" style="margin:0;">Cópia de segurança</div>
+          <div class="hint" style="margin:0;">Descarrega um ficheiro com todos os dados (clientes, visitas, agendas, vendedores, produtos). Guarde-o num local seguro: contém dados internos e as passwords em código.</div>
+          <button class="btn btn-secondary btn-sm" style="align-self:flex-start;" onclick="App.downloadBackup()" ${state.backupBusy ? 'disabled' : ''}>${state.backupBusy ? 'A preparar…' : 'Descarregar cópia (JSON)'}</button>
+          ${state.visitsCapped ? `<div class="hint" style="margin:0; color:var(--status-warn-fg);">Atenção: foi atingido o limite de ${VISITS_CAP} visitas carregadas. Peça a revisão do carregamento por período.</div>` : ''}
         </div>
         <div class="statgrid">
           <div class="stat-tile"><div class="stat-num mono">${visits.length}</div><div class="stat-label">Total de visitas</div></div>
@@ -8173,6 +8201,21 @@ function(t){t.__bidiEngine__=t.prototype.__bidiEngine__=function(t){var r,n,i,a,
     },
     mgrEditVendorInput(val){ state.mgrEditVendorName = val; },
     mgrEditVendorPhoneInput(val){ state.mgrEditVendorPhone = val; },
+    async downloadBackup(){
+      if(state.backupBusy) return;
+      state.backupBusy = true; renderView();
+      try{
+        const data = await exportBackupData();
+        const blob = new Blob([JSON.stringify(data)], { type:'application/json' });
+        const a = document.createElement('a');
+        a.href = URL.createObjectURL(blob);
+        a.download = 'backup-visitas-em-campo-' + todayDateStr() + '.json';
+        document.body.appendChild(a); a.click(); a.remove();
+        setTimeout(()=>URL.revokeObjectURL(a.href), 4000);
+        showToast('Cópia descarregada (' + Object.values(data.counts).reduce((x,y)=>x+y,0) + ' registos).');
+      }catch(e){ console.error('backup', e); showToast('Não foi possível criar a cópia. Tente de novo.'); }
+      state.backupBusy = false; renderView();
+    },
     wkSetWeek(val){ state.wkWeek = val || ''; renderView(); },
     wkEdit(id, val){ state.wkEdits = state.wkEdits || {}; state.wkEdits[(state.wkWeek || wkDefaultWeek()) + '|' + id] = val; },
     wkReset(id){ if(state.wkEdits) delete state.wkEdits[(state.wkWeek || wkDefaultWeek()) + '|' + id]; renderView(); },
