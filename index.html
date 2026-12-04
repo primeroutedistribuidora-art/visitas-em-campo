@@ -875,7 +875,7 @@ function(t){t.__bidiEngine__=t.prototype.__bidiEngine__=function(t){var r,n,i,a,
     mgrReportExportOpen:false, mgrReportExporting:false,
     mgrCompCanal:'', mgrCompTipo:'', mgrCompCat:'', mgrCompListCat:'', mgrCompListName:'',
     mgrProdTab:'own', mgrCompNew:{ competitor:'', product:'', category:'' }, mgrCompEditId:null, mgrCompDraft:{ competitor:'', product:'', category:'' },
-    mgrEditVendorId:null, mgrEditVendorName:'',
+    mgrEditVendorId:null, mgrEditVendorName:'', mgrEditVendorPhone:'', wkWeek:'', wkEdits:{},
     mgrEditClientId:null,
     mgrEditClient:{ gps:null, gpsStatus:null },
     mgrEditVisitId:null,
@@ -1697,6 +1697,20 @@ function(t){t.__bidiEngine__=t.prototype.__bidiEngine__=function(t){var r,n,i,a,
     const v = vendorById(id);
     if(v) Object.assign(v, patch);
     if(state.dbMode==='offline') saveOfflineStore();
+  }
+  async function setVendorPhone(id, phone){
+    const v = vendorById(id); if(!v) return false;
+    if(state.dbMode==='live'){ await db.collection('vendors').doc(id).update({ phone }); }
+    v.phone = phone;
+    if(state.dbMode==='offline') saveOfflineStore();
+    return true;
+  }
+  // número de WhatsApp: só dígitos, com indicativo (9 dígitos a começar por 8 = Moçambique, +258)
+  function normPhoneMz(raw){
+    let d = String(raw||'').replace(/\D/g,'').replace(/^00/,'');
+    if(!d) return '';
+    if(d.length===9 && d[0]==='8') d = '258' + d;
+    return (d.length>=10 && d.length<=15) ? d : '';
   }
   async function renameVendor(id, newName){
     const v = vendorById(id);
@@ -3218,6 +3232,7 @@ function(t){t.__bidiEngine__=t.prototype.__bidiEngine__=function(t){var r,n,i,a,
       else if(state.view==='mReport') html = viewManagerReport();
       else if(state.view==='mAgenda') html = viewManagerAgenda();
       else if(state.view==='portfolio') html = viewPortfolio();
+      else if(state.view==='mWeekly') html = viewManagerWeekly();
       else html = viewManagerDashboard();
     }else{
       if(state.view==='home') html = viewVendorHome();
@@ -5281,6 +5296,152 @@ function(t){t.__bidiEngine__=t.prototype.__bidiEngine__=function(t){var r,n,i,a,
     if(period==='30d') return 30;
     return null;
   }
+
+  /* ============ RESUMO SEMANAL DOS VENDEDORES (mensagem de WhatsApp pronta por vendedor) ============ */
+  const WK_SENT_KEY = 'visitasEmCampo.wkSent.v1';
+  function wkSentMap(){ try{ return JSON.parse(localStorage.getItem(WK_SENT_KEY)||'{}') || {}; }catch(e){ return {}; } }
+  function wkMarkSent(key){ try{ const m = wkSentMap(); m[key] = nowIso(); localStorage.setItem(WK_SENT_KEY, JSON.stringify(m)); }catch(e){} }
+  function wkDefaultWeek(){ return dateAdd(weekOf(todayDateStr()), -7); }   // semana anterior (segunda a domingo)
+  function wkWeekOptions(){
+    const cur = weekOf(todayDateStr());
+    return [0,1,2,3].map(i=>{ const m = dateAdd(cur, -7*i);
+      return { monday:m, label: (i===0 ? 'Semana em curso' : i===1 ? 'Semana anterior' : `Há ${i} semanas`) + ' · ' + fmtDateOnly(m).slice(0,5) + ' a ' + fmtDateOnly(dateAdd(m,6)).slice(0,5) }; });
+  }
+  function weeklyMetrics(V, monday){
+    const sunday = dateAdd(monday, 6), today = todayDateStr(), asOf = sunday < today ? sunday : today;
+    const dOf = v => localDateStr(v.timestamp);
+    const mine = state.data.visits.filter(v=>v.vendorId===V.id);
+    const all = mine.filter(v=>dOf(v)<=asOf);
+    const wk = all.filter(v=>dOf(v)>=monday);
+    const prevN = mine.filter(v=>dOf(v)>=dateAdd(monday,-7) && dOf(v)<=dateAdd(sunday,-7)).length;
+    const days = {}; wk.forEach(v=>{ days[dOf(v)] = (days[dOf(v)]||0)+1; });
+    const activeDays = Object.keys(days).length;
+    const missing = [];
+    for(let i=0;i<5;i++){ const d = dateAdd(monday,i); if(d<today && d<=asOf && !days[d]) missing.push(WD_ABBR[new Date(d+'T12:00:00').getDay()]); }
+    const n = wk.length, sales = wk.filter(v=>v.status==='venda').length, foll = wk.filter(v=>v.status==='acompanhar').length;
+    const noComp = wk.filter(v=>v.noCompetition && !(v.competition||[]).length).length;
+    const compRec = wk.filter(v=>(v.competition||[]).length).length;
+    const gps = wk.filter(v=>v.gps).length;
+    const ordersWk = wk.filter(v=>(v.orderItems||[]).length).length;
+    const pend = all.filter(v=>(v.orderItems||[]).length && !isDelivered(v));
+    const ageD = d => Math.round((new Date(asOf+'T12:00:00') - new Date(d+'T12:00:00'))/86400000);
+    const oldestPend = pend.reduce((a,v)=>Math.max(a, ageD(dOf(v))), 0);
+    const port = portfolioOf(V.id);
+    const last = {};
+    state.data.visits.forEach(v=>{ const d = dOf(v); if(d<=asOf && (!last[v.clientId] || d>last[v.clientId])) last[v.clientId] = d; });
+    const since = c => last[c.id] ? ageD(last[c.id]) : null;
+    const never = port.filter(c=>!last[c.id]).length;
+    const weeklyN = port.filter(c=>c.visitFrequency==='semanal').length;
+    const weeklyLate = port.filter(c=>c.visitFrequency==='semanal' && (since(c)==null || since(c)>10)).length;
+    const wkClients = new Set(wk.map(v=>v.clientId));
+    let planned = 0, hit = 0;
+    for(let i=0;i<7;i++){ const d = dateAdd(monday,i); if(d>asOf) break; const pl = planOf(V.id, d.slice(0,7));
+      if(pl && pl.status==='confirmed') (pl.days[d]||[]).forEach(cid=>{ planned++; if(wkClients.has(cid)) hit++; }); }
+    return { monday, sunday, n, activeDays, avg: activeDays ? n/activeDays : 0, missing, sales, foll, conv: n ? sales/n : null, noComp, compRec, gps, ordersWk,
+      pendN: pend.length, oldestPend, portN: port.length, never, weeklyN, weeklyLate, noGps: port.filter(c=>c.lat==null||c.lng==null).length,
+      noHood: port.filter(c=>!(c.neighborhood||'').trim()).length, planned, hit, prevN, totalEver: mine.length };
+  }
+  function weeklyMessage(V, m){
+    const first = (V.name||'').trim().split(/\s+/)[0] || 'colega';
+    const range = fmtDateOnly(m.monday).slice(0,5) + ' a ' + fmtDateOnly(m.sunday).slice(0,5);
+    const pct = x => Math.round(x*100) + '%';
+    const dec = x => (Math.round(x*10)/10).toString().replace('.',',');
+    const pl = (k, s, p) => k + ' ' + (k===1 ? s : p);
+    const L = [];
+    if(!m.totalEver){
+      L.push(`Olá ${first}, bom dia. Ainda não vejo visitas tuas registadas na app e queria perceber se está tudo bem.`, '');
+      L.push(`Tens ${pl(m.portN,'cliente','clientes')} na tua carteira. Há alguma dificuldade com o acesso à app, com o telemóvel ou com a rota? Se precisares, faço contigo uma chamada ou uma sessão rápida para te mostrar como se regista uma visita.`, '');
+      L.push(m.weeklyN ? `Sugestão para começar: visita primeiro os ${pl(m.weeklyN,'cliente semanal','clientes semanais')} e regista cada visita na app, com o GPS. A meta é começar já esta semana. Quando podemos falar?` : `Sugestão para começar: segue a Agenda e regista cada visita na app, com o GPS. A meta é começar já esta semana. Quando podemos falar?`);
+      return L.join('\n');
+    }
+    if(!m.n){
+      L.push(`Olá ${first}, bom dia. Na semana de ${range} não tenho visitas tuas registadas na app. Está tudo bem?`, '');
+      L.push('Se houve alguma dificuldade (acesso à app, telemóvel, rota), diz-me para te ajudar. Para retomar:');
+      const f = [];
+      if(m.weeklyLate) f.push(`dá prioridade aos ${pl(m.weeklyLate,'cliente semanal','clientes semanais')} há mais de 10 dias sem visita;`);
+      if(m.pendN) f.push(`confirma no Histórico as ${pl(m.pendN,'encomenda','encomendas')} já entregues (${m.pendN===1?'a mais antiga tem':'a mais antiga tem'} ${m.oldestPend} dias);`);
+      f.push('segue a Agenda e regista cada visita na app, com o GPS.');
+      f.forEach((x,i)=>L.push(`${i+1}. ${x}`));
+      return L.join('\n');
+    }
+    L.push(`Olá ${first}, bom dia. Resumo da tua semana (${range}):`, '');
+    L.push('*Números*');
+    L.push(`• ${pl(m.n,'visita','visitas')} em ${pl(m.activeDays,'dia','dias')} (média de ${dec(m.avg)} por dia)${m.prevN ? ` · ${m.n-m.prevN>=0?'+':''}${m.n-m.prevN} face à semana anterior` : ''}`);
+    L.push(`• ${pl(m.sales,'venda','vendas')} (${pct(m.conv)} das visitas)`);
+    if(m.ordersWk) L.push(`• ${pl(m.ordersWk,'encomenda registada','encomendas registadas')}`);
+    const good = [];
+    if(m.n>=5 && m.conv>=0.2) good.push(`Boa conversão: ${pct(m.conv)} das visitas terminaram em venda.`);
+    if(m.prevN>0 && m.n>m.prevN) good.push(`Mais visitas do que na semana anterior (${m.n} contra ${m.prevN}).`);
+    if(m.n>=5 && m.gps/m.n>=0.9) good.push('Visitas com GPS confirmado.');
+    if(m.n>=5 && m.compRec/m.n>=0.5) good.push('Concorrência bem registada.');
+    if(m.planned>=5 && m.hit/m.planned>=0.7) good.push(`Cumpriste ${pct(m.hit/m.planned)} da agenda planeada.`);
+    if(good.length){ L.push('', '*O que está bom*'); good.slice(0,3).forEach(x=>L.push('• ' + x)); }
+    const foc = [];
+    if(m.missing.length) foc.push(`Dias úteis sem visitas: ${m.missing.join(', ')}. Tenta visitar todos os dias úteis.`);
+    if(m.avg<8) foc.push(`Sobe o ritmo: média de ${dec(m.avg)} ${m.avg===1?'visita':'visitas'} por dia ativo (a Agenda propõe 12).`);
+    if(m.pendN) foc.push(`Tens ${pl(m.pendN,'encomenda','encomendas')} por confirmar entrega (a mais antiga com ${m.oldestPend} dias). Se já foram entregues, confirma no Histórico.`);
+    if(m.weeklyLate) foc.push(m.weeklyLate===1 ? 'Tens 1 cliente semanal há mais de 10 dias sem visita: dá-lhe prioridade.' : `Tens ${m.weeklyLate} clientes semanais há mais de 10 dias sem visita: dá-lhes prioridade.`);
+    if(m.n>=8 && m.conv<0.15) foc.push(`Só ${pl(m.sales,'venda','vendas')} em ${m.n} visitas (${m.foll} ficaram "a acompanhar"). Faz o seguimento desses clientes e tenta fechar a venda na visita seguinte.`);
+    if(m.n>=5 && m.noComp/m.n>=0.7) foc.push(`Marcaste "sem concorrentes" em ${m.noComp} de ${m.n} visitas. Confirma em cada cliente se há produtos concorrentes e regista-os com os preços.`);
+    if(m.never) foc.push(`Ainda tens ${m.never} de ${m.portN} clientes da carteira por visitar. Segue a Agenda.`);
+    if(m.portN && (m.noGps/m.portN>=0.25 || m.noHood>=5)) foc.push(`Ao visitar, capta o GPS e preenche o bairro (faltam GPS em ${m.noGps} clientes e bairro em ${m.noHood}).`);
+    L.push('', '*Onde focar esta semana*');
+    if(foc.length) foc.slice(0,4).forEach((x,i)=>L.push(`${i+1}. ${x}`)); else L.push('Continua assim: sem pontos críticos esta semana.');
+    L.push('', 'Qualquer dificuldade, diz-me. Bom trabalho!');
+    return L.join('\n');
+  }
+  function wkVendors(){ return state.data.vendors.filter(V=>portfolioOf(V.id).length || state.data.visits.some(v=>v.vendorId===V.id)).slice().sort((a,b)=>a.name.localeCompare(b.name)); }
+  function wkUnsentCount(){
+    const monday = wkDefaultWeek(), sent = wkSentMap();
+    return wkVendors().filter(V=>!sent[monday + '|' + V.id]).length;
+  }
+  function viewManagerWeekly(){
+    const monday = state.wkWeek || wkDefaultWeek();
+    const opts = wkWeekOptions();
+    const sent = wkSentMap();
+    const vendors = wkVendors();
+    return `
+      <div class="stack">
+        <div class="row-wrap" style="justify-content:space-between; align-items:center;">
+          <h2 style="margin:0;">Resumo semanal</h2>
+          <button class="btn btn-ghost btn-sm" onclick="App.goto('dashboard')">← Painel</button>
+        </div>
+        <p class="hint">Mensagem de WhatsApp pronta para cada vendedor, calculada com os dados da app (visitas, vendas, entregas, carteira e agenda). Pode editar o texto antes de enviar; o botão abre o WhatsApp com a mensagem escrita.</p>
+        <div class="field">
+          <label for="wkWeekSel">Semana (segunda a domingo)</label>
+          <select id="wkWeekSel" onchange="App.wkSetWeek(this.value)">
+            ${opts.map(o=>`<option value="${o.monday}" ${o.monday===monday?'selected':''}>${esc(o.label)}</option>`).join('')}
+          </select>
+        </div>
+        ${vendors.length ? vendors.map(V=>{
+          const m = weeklyMetrics(V, monday);
+          const key = monday + '|' + V.id;
+          const text = (state.wkEdits && state.wkEdits[key] != null) ? state.wkEdits[key] : weeklyMessage(V, m);
+          const isSent = !!sent[key];
+          return `
+          <div class="card stack" style="gap:8px;">
+            <div class="row-wrap" style="justify-content:space-between; align-items:center; gap:8px;">
+              <div class="client-name">${esc(V.name)}</div>
+              ${isSent ? `<span class="chip status-good">Enviado · ${esc(fmtDateTime(sent[key]))}</span>` : `<span class="chip status-neutral">Por enviar</span>`}
+            </div>
+            <div class="row-wrap" style="gap:6px;">
+              <span class="chip status-neutral">${m.n} visita(s)</span>
+              <span class="chip status-neutral">${m.sales} venda(s)</span>
+              ${m.pendN ? `<span class="chip status-warn">${m.pendN} entrega(s) por confirmar</span>` : ''}
+              ${m.missing.length ? `<span class="chip status-warn">sem visitas: ${esc(m.missing.join(', '))}</span>` : ''}
+            </div>
+            <textarea id="wkMsg_${V.id}" rows="12" style="width:100%; font:inherit; font-size:14px; line-height:1.4;" oninput="App.wkEdit('${V.id}', this.value)">${esc(text)}</textarea>
+            <div class="row-wrap" style="gap:8px;">
+              <button class="btn btn-primary btn-sm" onclick="App.wkSend('${V.id}')">Enviar no WhatsApp</button>
+              <button class="btn btn-secondary btn-sm" onclick="App.wkCopy('${V.id}')">Copiar</button>
+              <button class="btn btn-ghost btn-sm" onclick="App.wkReset('${V.id}')">Repor texto</button>
+            </div>
+            ${V.phone ? '' : `<div class="hint" style="margin:0;">Sem número de WhatsApp guardado: o WhatsApp vai pedir para escolher o contacto. Guarde o número em Vendedores → Editar nome e WhatsApp.</div>`}
+          </div>`;
+        }).join('') : `<div class="empty-state"><p>Ainda não há vendedores com carteira ou visitas.</p></div>`}
+      </div>`;
+  }
+
   function viewManagerDashboard(){
     const visits = state.data.visits;
     const byStatus = { venda:0, acompanhar:0, sem_interesse:0, ausente:0 };
@@ -5302,6 +5463,14 @@ function(t){t.__bidiEngine__=t.prototype.__bidiEngine__=function(t){var r,n,i,a,
     return `
       <div class="stack">
         <h2>Painel</h2>
+        <div class="card stack" style="gap:8px;">
+          <div class="row-wrap" style="justify-content:space-between; align-items:center; gap:8px;">
+            <div class="section-title" style="margin:0;">Resumo semanal dos vendedores</div>
+            ${(()=>{ const k = wkUnsentCount(); const dow = new Date(todayDateStr()+'T12:00:00').getDay(); return k && dow>=1 && dow<=3 ? `<span class="chip status-warn">${k} por enviar</span>` : ''; })()}
+          </div>
+          <div class="hint" style="margin:0;">Mensagens de WhatsApp prontas, com o desempenho da semana e o foco de cada vendedor.</div>
+          <button class="btn btn-secondary btn-sm" style="align-self:flex-start;" onclick="App.goto('mWeekly')">Abrir resumo semanal</button>
+        </div>
         <div class="statgrid">
           <div class="stat-tile"><div class="stat-num mono">${visits.length}</div><div class="stat-label">Total de visitas</div></div>
           <div class="stat-tile"><div class="stat-num mono" style="color:var(--status-good-fg);">${byStatus.venda}</div><div class="stat-label">Vendas realizadas</div></div>
@@ -5780,7 +5949,7 @@ function(t){t.__bidiEngine__=t.prototype.__bidiEngine__=function(t){var r,n,i,a,
                   <div class="client-recency">${s.count ? `${s.count} visita(s) · última ${fmtRecency(s.last)}` : 'ainda sem visitas'}${!v.passwordHash ? ' · <span class="chip status-warn">sem password definida</span>' : ''}</div>
                 </div>
                 <div class="row-wrap" style="gap:6px; flex:none;">
-                  <button class="btn btn-ghost btn-sm" onclick="App.mgrToggleEditVendor('${v.id}')">${editOpen ? 'Cancelar' : 'Editar nome'}</button>
+                  <button class="btn btn-ghost btn-sm" onclick="App.mgrToggleEditVendor('${v.id}')">${editOpen ? 'Cancelar' : 'Editar nome e WhatsApp'}</button>
                   <button class="btn btn-ghost btn-sm" onclick="App.toggleResetPassword('${v.id}')">${resetOpen ? 'Cancelar' : 'Repor password'}</button>
                 </div>
                 ${editOpen ? `
@@ -5789,8 +5958,12 @@ function(t){t.__bidiEngine__=t.prototype.__bidiEngine__=function(t){var r,n,i,a,
                     <label for="mgrEditVendorName">Nome do vendedor</label>
                     <input type="text" id="mgrEditVendorName" value="${esc(state.mgrEditVendorName)}" oninput="App.mgrEditVendorInput(this.value)" onkeydown="if(event.key==='Enter'){App.mgrSaveVendorName('${v.id}')}" />
                   </div>
-                  <div class="hint">A password não muda. O nome novo passa a aparecer em todo o histórico, relatórios e gráficos.</div>
-                  <button class="btn btn-primary btn-sm" style="align-self:flex-start;" onclick="App.mgrSaveVendorName('${v.id}')">Guardar nome</button>
+                  <div class="field">
+                    <label for="mgrEditVendorPhone">WhatsApp (com indicativo, ex: 258 84 123 4567)</label>
+                    <input type="text" id="mgrEditVendorPhone" inputmode="tel" value="${esc(state.mgrEditVendorPhone)}" placeholder="ex: 84 123 4567" oninput="App.mgrEditVendorPhoneInput(this.value)" />
+                  </div>
+                  <div class="hint">A password não muda. O nome novo passa a aparecer em todo o histórico, relatórios e gráficos. O número serve para enviar o resumo semanal por WhatsApp.</div>
+                  <button class="btn btn-primary btn-sm" style="align-self:flex-start;" onclick="App.mgrSaveVendorName('${v.id}')">Guardar</button>
                 </div>` : ''}
                 ${resetOpen ? `
                 <div class="stack" style="gap:8px; width:100%; margin-top:6px; padding-top:10px; border-top:1px solid var(--border);">
@@ -7995,23 +8168,49 @@ function(t){t.__bidiEngine__=t.prototype.__bidiEngine__=function(t){var r,n,i,a,
     },
     mgrToggleEditVendor(id){
       if(state.mgrEditVendorId===id){ state.mgrEditVendorId = null; }
-      else{ const v = vendorById(id); state.mgrEditVendorId = id; state.mgrEditVendorName = v ? v.name : ''; state.mgrResetOpenId = null; }
+      else{ const v = vendorById(id); state.mgrEditVendorId = id; state.mgrEditVendorName = v ? v.name : ''; state.mgrEditVendorPhone = (v && v.phone) || ''; state.mgrResetOpenId = null; }
       renderView();
     },
     mgrEditVendorInput(val){ state.mgrEditVendorName = val; },
+    mgrEditVendorPhoneInput(val){ state.mgrEditVendorPhone = val; },
+    wkSetWeek(val){ state.wkWeek = val || ''; renderView(); },
+    wkEdit(id, val){ state.wkEdits = state.wkEdits || {}; state.wkEdits[(state.wkWeek || wkDefaultWeek()) + '|' + id] = val; },
+    wkReset(id){ if(state.wkEdits) delete state.wkEdits[(state.wkWeek || wkDefaultWeek()) + '|' + id]; renderView(); },
+    wkSend(id){
+      const V = vendorById(id); if(!V) return;
+      const monday = state.wkWeek || wkDefaultWeek();
+      const ta = document.getElementById('wkMsg_' + id);
+      const text = ta ? ta.value : weeklyMessage(V, weeklyMetrics(V, monday));
+      const phone = normPhoneMz(V.phone || '');
+      const url = 'https://wa.me/' + phone + '?text=' + encodeURIComponent(text);
+      window.open(url, '_blank', 'noopener');
+      wkMarkSent(monday + '|' + id);
+      renderView();
+    },
+    async wkCopy(id){
+      const ta = document.getElementById('wkMsg_' + id); if(!ta) return;
+      let ok = false;
+      try{ await navigator.clipboard.writeText(ta.value); ok = true; }catch(e){}
+      if(!ok){ try{ ta.select(); ok = document.execCommand('copy'); }catch(e){} }
+      showToast(ok ? 'Mensagem copiada.' : 'Não foi possível copiar. Selecione o texto e copie.');
+    },
     async mgrSaveVendorName(id){
       const v = vendorById(id);
       if(!v) return;
       const name = (state.mgrEditVendorName||'').replace(/\s+/g,' ').trim();
       if(!name){ showToast('Indique o nome do vendedor.'); return; }
-      if(name === v.name){ state.mgrEditVendorId = null; renderView(); return; }
-      if(state.data.vendors.some(x=>x.id!==id && x.name.trim().toLowerCase()===name.toLowerCase())){
+      const phoneRaw = (state.mgrEditVendorPhone||'').trim();
+      const phone = normPhoneMz(phoneRaw);
+      if(phoneRaw && !phone){ showToast('Número de WhatsApp inválido. Use o indicativo, ex: 258 84 123 4567.'); return; }
+      const nameChanged = name !== v.name, phoneChanged = phone !== (v.phone || '');
+      if(!nameChanged && !phoneChanged){ state.mgrEditVendorId = null; renderView(); return; }
+      if(nameChanged && state.data.vendors.some(x=>x.id!==id && x.name.trim().toLowerCase()===name.toLowerCase())){
         showToast('Já existe um vendedor com esse nome.'); return;
       }
-      try{ await renameVendor(id, name); }
-      catch(e){ showToast('Não foi possível guardar o nome. Tente de novo.'); return; }
-      state.mgrEditVendorId = null; state.mgrEditVendorName = '';
-      showToast('Nome atualizado.');
+      try{ if(nameChanged) await renameVendor(id, name); if(phoneChanged) await setVendorPhone(id, phone); }
+      catch(e){ showToast('Não foi possível guardar. Tente de novo.'); return; }
+      state.mgrEditVendorId = null; state.mgrEditVendorName = ''; state.mgrEditVendorPhone = '';
+      showToast('Vendedor atualizado.');
       renderView();
     },
     toggleResetPassword(id){
