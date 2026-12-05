@@ -1232,6 +1232,7 @@ function(t){t.__bidiEngine__=t.prototype.__bidiEngine__=function(t){var r,n,i,a,
   }
   function fbReportError(e){
     const code = (e && (e.code || e.message)) || 'erro';
+    if(e && e.code==='permission-denied'){ try{ secOnDenied(); }catch(x){} }
     if(state.dbError !== code){ state.dbError = code; try{ render(); }catch(x){} }
   }
   // Escritas: esperam pela confirmação do servidor até 1,5 s; sem rede, ficam em fila no aparelho e a app continua (não bloqueia o trabalho em campo)
@@ -1305,71 +1306,353 @@ function(t){t.__bidiEngine__=t.prototype.__bidiEngine__=function(t){var r,n,i,a,
       loadOfflineStore();
     }else{
       state.dbMode = 'live';
-      subscribeAll();
+      if(db.isFirebase){ try{ await secInit(); }catch(e){ console.error('secInit', e); subscribeAll(); } }
+      else subscribeAll();
     }
     state.ready = true;
     render();
   }
+  /* ============ SEGURANÇA: login individual (Firebase Auth) + regras por perfil ============
+     Interruptor: documento directory/_meta { secure:true|false }. Com secure:false a app funciona como antes (login por nome + password
+     guardada em hash). Com secure:true cada pessoa entra com a sua própria conta Firebase e as regras do Firestore limitam o que cada perfil lê e grava.
+     A conta Firebase de cada vendedor/fornecedor/utilizador tem como password o hash (SHA-256) da password escolhida: assim as passwords
+     antigas continuam a funcionar na migração, sem ninguém as ter de repetir. */
+  const SEC_DOMAIN = 'visitas.primeroute.app';
+  const SEC_LS = 'visitasEmCampo.secure';
+  const SEC_ROLE_LS = 'visitasEmCampo.secRole';
+  const SEC_MGR_EMAIL_LS = 'visitasEmCampo.mgrEmail';
+  const SEC_PW_PAD = '#visitas';
+  function secEmail(kind, id, ver){ return kind + '-' + String(id).toLowerCase().replace(/[^a-z0-9]/g,'') + (ver>1 ? '-v'+ver : '') + '@' + SEC_DOMAIN; }
+  function secKindName(k){ return k==='v' ? 'vendor' : k==='s' ? 'supplier' : 'orders'; }
+  function secAuthErr(e){
+    const c = e && e.code;
+    if(c==='auth/invalid-credential' || c==='auth/wrong-password' || c==='auth/user-not-found' || c==='auth/invalid-login-credentials' || c==='auth/invalid-email') return 'Password incorreta.';
+    if(c==='auth/too-many-requests') return 'Demasiadas tentativas. Aguarde alguns minutos e tente de novo.';
+    if(c==='auth/network-request-failed') return 'Sem ligação à internet.';
+    if(c==='auth/operation-not-allowed') return 'O início de sessão por email/password ainda não está ativo no Firebase.';
+    return 'Não foi possível entrar (' + (c || 'erro') + ').';
+  }
+  function secErrMsg(e){
+    if(e && e.secMsg) return e.secMsg;
+    const c = e && e.code;
+    if(c==='permission-denied') return 'Sem permissão para esta operação.';
+    if(c==='auth/operation-not-allowed') return 'Ative "Email/Password" em Firebase → Authentication → Sign-in method.';
+    if(c==='auth/requires-recent-login') return 'Por segurança, saia e entre de novo e repita a operação.';
+    if(c==='auth/network-request-failed' || c==='unavailable') return 'Sem ligação à internet.';
+    return 'Não foi possível concluir. Tente de novo.';
+  }
+  function secAdminAuth(){
+    let a; try{ a = firebase.app('sec'); }catch(e){ a = firebase.initializeApp(window.FIREBASE_CONFIG, 'sec'); }
+    const au = a.auth();
+    try{ au.setPersistence(firebase.auth.Auth.Persistence.NONE); }catch(e){}
+    return au;
+  }
+  // cria uma conta sem mexer na sessão do gestor (segunda instância do Firebase)
+  async function secCreateAccount(email, pw){
+    const au = secAdminAuth();
+    try{ const cred = await au.createUserWithEmailAndPassword(email, pw); const uid = cred.user.uid; await au.signOut(); return uid; }
+    catch(e){ try{ await au.signOut(); }catch(_){} throw e; }
+  }
+  async function secProbeAccount(email, pw){
+    const au = secAdminAuth();
+    try{ const cred = await au.signInWithEmailAndPassword(email, pw); const uid = cred.user.uid; await au.signOut(); return uid; }
+    catch(e){ try{ await au.signOut(); }catch(_){} throw e; }
+  }
+  // cria (ou renova) o acesso individual de um vendedor/fornecedor/utilizador de encomendas
+  async function secProvision(kind, id, name, salt, hash){
+    const key = kind + '-' + id;
+    const prev = (state.data.directory || {})[key] || null;
+    let ver = Math.max(1, ((prev && prev.ver) || 0) + 1), uid = null, tries = 0;
+    while(!uid && tries < 8){
+      try{ uid = await secCreateAccount(secEmail(kind, id, ver), hash); }
+      catch(e){ if(e && e.code==='auth/email-already-in-use'){ ver++; tries++; } else throw e; }
+    }
+    if(!uid){ const e = new Error('sem versão livre'); e.secMsg = 'Não foi possível criar o acesso. Tente de novo.'; throw e; }
+    const roleBody = kind==='v' ? { role:'vendor', vendorId:id, name } : kind==='s' ? { role:'supplier', supplierId:id, name } : { role:'orders', ordersUserId:id, name };
+    await db.doc('roles/' + uid).set(roleBody);
+    const dirBody = { kind: secKindName(kind), id, name, salt, ver, uid, updatedAt: nowIso() };
+    await db.doc('directory/' + key).set(dirBody);
+    if(!state.data.directory) state.data.directory = {};
+    state.data.directory[key] = dirBody;
+    if(prev && prev.uid && prev.uid !== uid){ try{ await db.doc('roles/' + prev.uid).delete(); }catch(e){} }
+    return uid;
+  }
+  async function secRemoveAccess(kind, id){
+    const key = kind + '-' + id;
+    const prev = (state.data.directory || {})[key];
+    if(prev && prev.uid){ try{ await db.doc('roles/' + prev.uid).delete(); }catch(e){} }
+    try{ await db.doc('directory/' + key).delete(); }catch(e){}
+    if(state.data.directory) delete state.data.directory[key];
+  }
+  async function secRenameAccess(kind, id, name){
+    const key = kind + '-' + id;
+    const prev = (state.data.directory || {})[key];
+    if(!prev) return;
+    try{ await db.doc('directory/' + key).update({ name }); prev.name = name; }catch(e){}
+    if(prev.uid){ try{ await db.doc('roles/' + prev.uid).update({ name }); }catch(e){} }
+  }
+  function secDirList(dir, kind){
+    return Object.keys(dir).map(k=>dir[k]).filter(d=>d && d.kind===kind)
+      .map(d=>({ id:d.id, name:d.name, passSalt:d.salt, passwordHash: d.uid ? 'secure' : null, hasAccount: !!d.uid }))
+      .sort((a,b)=>String(a.name||'').localeCompare(String(b.name||'')));
+  }
+  function secApplyDirectory(snap, forLogin){
+    const dir = {}; snap.docs.forEach(d=>{ if(d.id!=='_meta') dir[d.id] = d.data(); });
+    state.data.directory = dir;
+    if(forLogin){
+      state.data.vendors = secDirList(dir, 'vendor'); state.vendorsLoaded = true;
+      state.data.suppliers = secDirList(dir, 'supplier'); state.suppliersLoaded = true;
+      state.data.orderUsers = secDirList(dir, 'orders'); state.ordersUsersLoaded = true;
+    }
+    render();
+  }
+  function secSubscribeDirectory(forLogin){
+    db.collection('directory').onSnapshot(snap=>secApplyDirectory(snap, forLogin), ()=>{});
+    db.doc('directory/_meta').onSnapshot(snap=>{ state.secMeta = snap.exists ? snap.data() : null; render(); }, ()=>{});
+  }
+  function secSessionFromRole(role){
+    if(role.role==='manager') return { role:'manager' };
+    if(role.role==='vendor') return { role:'vendor', vendorId:role.vendorId, vendorName:role.name };
+    if(role.role==='supplier') return { role:'supplier', supplierId:role.supplierId, supplierName:role.name };
+    if(role.role==='orders') return { role:'orders', ordersUserId:role.ordersUserId, ordersUserName:role.name };
+    return null;
+  }
+  function secSubscribeRole(role){
+    const r = role.role;
+    const base = ['vendors','clients','visits','productImages','products','categories','competitors','orders','routes'];
+    if(r==='manager'){ subscribeAll(base.concat(['plans','suppliers','orderUsers'])); secSubscribeDirectory(false); }
+    else if(r==='vendor'){ subscribeAll(base.concat(['plans'])); }
+    else if(r==='supplier'){
+      subscribeAll(base);
+      db.doc('suppliers/' + role.supplierId).onSnapshot(snap=>{
+        state.data.suppliers = snap.exists ? [{ id:snap.id, ...snap.data() }] : [];
+        state.suppliersLoaded = true; render();
+      }, ()=>{ state.suppliersLoaded = true; });
+    }
+    else if(r==='orders'){
+      subscribeAll(base);
+      state.data.orderUsers = [{ id:role.ordersUserId, name:role.name }]; state.ordersUsersLoaded = true;
+    }
+  }
+  // decide se a app está em modo seguro e liga as subscrições certas
+  async function secInit(){
+    const au = firebase.auth();
+    const u = au.currentUser;
+    let secure = !!(u && !u.isAnonymous);
+    const online = !(typeof navigator!=='undefined' && navigator.onLine===false);
+    if(!secure){
+      let m = null; try{ m = await db.doc('directory/_meta').get(); }catch(e){ m = null; }
+      if(m && m.exists) secure = !!m.data().secure;
+      else if(!online){ try{ secure = localStorage.getItem(SEC_LS)==='1'; }catch(e){} }
+      if(m && (m.exists || online)){ try{ localStorage.setItem(SEC_LS, secure ? '1' : '0'); }catch(e){} }
+    }else{ try{ localStorage.setItem(SEC_LS, '1'); }catch(e){} }
+    state.secure = secure;
+    if(!secure){ subscribeAll(); secSubscribeLegacyDirectory(); return; }
+    state.data.directory = state.data.directory || {};
+    if(u && !u.isAnonymous){
+      let role = null;
+      try{ const r = await db.doc('roles/' + u.uid).get(); if(r.exists) role = r.data(); }catch(e){}
+      if(!role){
+        try{ const c = JSON.parse(localStorage.getItem(SEC_ROLE_LS) || 'null'); if(c && c.uid===u.uid && !online) role = c.role; }catch(e){}
+      }
+      if(!role){
+        // acesso removido ou inválido: volta ao início de sessão
+        try{ localStorage.removeItem('visitasEmCampo.session'); localStorage.removeItem(SEC_ROLE_LS); }catch(e){}
+        try{ await au.signOut(); }catch(e){}
+        location.reload();
+        return;
+      }
+      try{ localStorage.setItem(SEC_ROLE_LS, JSON.stringify({ uid:u.uid, role })); }catch(e){}
+      state.secRole = role;
+      const s = secSessionFromRole(role);
+      saveSession(s);
+      state.view = s.role==='manager' ? 'dashboard' : s.role==='supplier' ? 'sReport' : s.role==='orders' ? 'oDesk' : 'home';
+      secSubscribeRole(role);
+    }else{
+      state.session = null; try{ localStorage.removeItem('visitasEmCampo.session'); }catch(e){}
+      state.view = 'login'; state.loginStep = 'choose';
+      secSubscribeDirectory(true);
+    }
+  }
+  // modo antigo: o gestor precisa de ver o diretório/migração
+  function secSubscribeLegacyDirectory(){
+    try{
+      db.collection('directory').onSnapshot(snap=>secApplyDirectory(snap, false), ()=>{});
+      db.doc('directory/_meta').onSnapshot(snap=>{ state.secMeta = snap.exists ? snap.data() : null; if(state.session && state.session.role==='manager') render(); }, ()=>{});
+    }catch(e){}
+  }
+  let secDeniedChecking = false;
+  async function secOnDenied(){
+    if(secDeniedChecking || state.secure || !db || !db.isFirebase) return;
+    secDeniedChecking = true;
+    try{
+      const m = await db.doc('directory/_meta').get();
+      if(m.exists && m.data().secure){
+        let last = 0; try{ last = +sessionStorage.getItem('visitasEmCampo.secReload') || 0; }catch(e){}
+        if(Date.now() - last > 30000){ try{ sessionStorage.setItem('visitasEmCampo.secReload', String(Date.now())); }catch(e){} location.reload(); }
+      }
+    }catch(e){}
+    secDeniedChecking = false;
+  }
+  async function secSignIn(email, pw){
+    await firebase.auth().signInWithEmailAndPassword(email, pw);
+    await new Promise(r=>setTimeout(r, 250));
+  }
+  // entrada de vendedor / fornecedor / utilizador de encomendas; devolve texto de erro ou recarrega a app
+  async function secPasswordLogin(kind, id, pass, fallbackSalt){
+    const dir = (state.data.directory || {})[kind + '-' + id];
+    if(!dir || !dir.uid) return 'O seu acesso ainda não está ativo. Peça ao gestor para definir a password.';
+    const hash = await hashPassword(pass, dir.salt || fallbackSalt);
+    try{ await secSignIn(secEmail(kind, id, dir.ver), hash); }catch(e){ return secAuthErr(e); }
+    location.reload();
+    return null;
+  }
+  async function secManagerLogin(email, pass){
+    const h = await hashPassword(pass, 'gestor-visitas-em-campo');
+    const tries = [h, pass.length >= 6 ? pass : pass + SEC_PW_PAD];
+    let lastErr = null;
+    for(const pw of tries){
+      try{ await secSignIn(email, pw); lastErr = null; break; }
+      catch(e){ lastErr = e; if(e && (e.code==='auth/too-many-requests' || e.code==='auth/network-request-failed')) break; }
+    }
+    if(lastErr) return secAuthErr(lastErr);
+    try{ localStorage.setItem(SEC_MGR_EMAIL_LS, email); }catch(e){}
+    location.reload();
+    return null;
+  }
+  const EMAIL_RE = /^[^\s@,;<>]+@[^\s@,;<>]+\.[^\s@,;<>]{2,}$/;
+  /* ----- Gestor: migração e ativação do login individual ----- */
+  async function secMigrateAll(email){
+    const ma = state.data.managerAuth;
+    if(!ma || !ma.passwordHash) throw Object.assign(new Error('x'), { secMsg:'Defina primeiro a password do gestor.' });
+    const createOrProbe = async (em, hash)=>{
+      try{ return await secCreateAccount(em, hash); }
+      catch(e){
+        if(e && e.code==='auth/email-already-in-use'){
+          try{ return await secProbeAccount(em, hash); }
+          catch(e2){ throw Object.assign(new Error('x'), { secMsg:'O email ' + em + ' já existe com outra password.' }); }
+        }
+        throw e;
+      }
+    };
+    const mUid = await createOrProbe(email, ma.passwordHash);
+    await db.doc('roles/' + mUid).set({ role:'manager', name:'Gestor' });
+    const dir = state.data.directory || {};
+    const groups = [
+      ['v','vendor', state.data.vendors||[], v=>v.passSalt || v.name],
+      ['s','supplier', state.data.suppliers||[], x=>x.passSalt || ('fornecedor:' + x.name)],
+      ['o','orders', state.data.orderUsers||[], x=>x.passSalt || ('encomendas:' + x.name)],
+    ];
+    let made = 0, pending = 0;
+    for(const [k, kindName, list, saltOf] of groups){
+      for(const x of list){
+        const key = k + '-' + x.id;
+        if(dir[key] && dir[key].uid) continue;
+        const salt = saltOf(x);
+        if(!x.passwordHash){
+          await db.doc('directory/' + key).set({ kind:kindName, id:x.id, name:x.name, salt, ver:0, uid:null, updatedAt: nowIso() });
+          pending++; continue;
+        }
+        const uid = await createOrProbe(secEmail(k, x.id, 1), x.passwordHash);
+        const roleBody = k==='v' ? { role:'vendor', vendorId:x.id, name:x.name } : k==='s' ? { role:'supplier', supplierId:x.id, name:x.name } : { role:'orders', ordersUserId:x.id, name:x.name };
+        await db.doc('roles/' + uid).set(roleBody);
+        await db.doc('directory/' + key).set({ kind:kindName, id:x.id, name:x.name, salt, ver:1, uid, updatedAt: nowIso() });
+        made++;
+      }
+    }
+    await db.doc('directory/_meta').set({ secure:false, migratedAt: nowIso(), managerUid: mUid, managerEmailHint: maskEmail(email) });
+    return { made, pending };
+  }
+  function secDownloadBackupFile(data){
+    const blob = new Blob([JSON.stringify(data)], { type:'application/json' });
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = 'backup-visitas-em-campo-' + todayDateStr() + '.json';
+    document.body.appendChild(a); a.click(); a.remove();
+    setTimeout(()=>URL.revokeObjectURL(a.href), 4000);
+  }
+  async function secActivate(email){
+    const meta = state.secMeta;
+    if(!meta || !meta.managerUid) throw Object.assign(new Error('x'), { secMsg:'Faça primeiro a preparação das contas.' });
+    const ma = state.data.managerAuth;
+    // cópia de segurança antes de mudar
+    secDownloadBackupFile(await exportBackupData());
+    // entra como gestor com a conta individual (as regras ainda aceitam qualquer sessão)
+    const au = firebase.auth();
+    try{ await au.signInWithEmailAndPassword(email, ma.passwordHash); }
+    catch(e){ throw Object.assign(new Error('x'), { secMsg: secAuthErr(e) }); }
+    await new Promise(r=>setTimeout(r, 300));
+    // remove papéis que não pertencem a ninguém do diretório
+    const ok = new Set([meta.managerUid]);
+    Object.values(state.data.directory || {}).forEach(d=>{ if(d && d.uid) ok.add(d.uid); });
+    const snap = await db.collection('roles').get();
+    for(const d of snap.docs){ if(!ok.has(d.id)){ try{ await db.doc('roles/' + d.id).delete(); }catch(e){} } }
+    await db.doc('directory/_meta').update({ secure:true, activatedAt: nowIso() });
+    try{ localStorage.setItem(SEC_LS, '1'); localStorage.setItem(SEC_MGR_EMAIL_LS, email); }catch(e){}
+    await new Promise(r=>setTimeout(r, 400));
+    location.reload();
+  }
   const VISITS_CAP = 8000;   // limite de segurança (antes: 500, que cortava o histórico)
-  function subscribeAll(){
-    db.collection('vendors').orderBy('name').onSnapshot(snap=>{
+  function subscribeAll(only){
+    const want = k=>!only || only.indexOf(k)>=0;
+    if(want('vendors')) db.collection('vendors').orderBy('name').onSnapshot(snap=>{
       state.data.vendors = snap.docs.map(d=>({ id:d.id, ...d.data() }));
       state.vendorsLoaded = true;
       render();
     }, ()=>{});
-    db.collection('plans').onSnapshot(snap=>{
+    if(want('plans')) db.collection('plans').onSnapshot(snap=>{
       state.data.plans = snap.docs.map(d=>({ id:d.id, ...d.data() }));
       state.plansLoaded = true;
       render();
     }, ()=>{});
-    db.collection('suppliers').onSnapshot(snap=>{
+    if(want('suppliers')) db.collection('suppliers').onSnapshot(snap=>{
       state.data.suppliers = snap.docs.map(d=>({ id:d.id, ...d.data() })).sort((a,b)=>String(a.name||'').localeCompare(String(b.name||'')));
       state.suppliersLoaded = true;
       render();
     }, ()=>{ state.suppliersLoaded = true; });
-    db.collection('orderUsers').onSnapshot(snap=>{
+    if(want('orderUsers')) db.collection('orderUsers').onSnapshot(snap=>{
       state.data.orderUsers = snap.docs.map(d=>({ id:d.id, ...d.data() })).sort((a,b)=>String(a.name||'').localeCompare(String(b.name||'')));
       state.ordersUsersLoaded = true;
       render();
     }, ()=>{ state.ordersUsersLoaded = true; });
-    db.collection('clients').orderBy('name').onSnapshot(snap=>{
+    if(want('clients')) db.collection('clients').orderBy('name').onSnapshot(snap=>{
       state.data.clients = snap.docs.map(d=>({ id:d.id, ...d.data() }));
       state.clientsLoaded = true;
       render();
     }, ()=>{});
-    db.collection('visits').orderBy('timestamp','desc').limit(VISITS_CAP).onSnapshot(snap=>{
+    if(want('visits')) db.collection('visits').orderBy('timestamp','desc').limit(VISITS_CAP).onSnapshot(snap=>{
       state.data.visits = snap.docs.map(d=>({ id:d.id, ...d.data() }));
       state.visitsCapped = snap.docs.length >= VISITS_CAP;
       state.visitsLoaded = true;
       render();
     }, ()=>{});
-    db.collection('productImages').limit(500).onSnapshot(snap=>{
+    if(want('productImages')) db.collection('productImages').limit(500).onSnapshot(snap=>{
       const map = {};
       snap.docs.forEach(d=>{ const x = d.data(); if(x && x.data) map[d.id] = x.data; });
       state.data.productImages = map;
       render();
     }, ()=>{});
-    db.doc('settings/products').onSnapshot(snap=>{
+    if(want('products')) db.doc('settings/products').onSnapshot(snap=>{
       state.data.products = normalizeProducts(snap.exists ? snap.data().items : null);
       render();
     }, ()=>{});
-    db.doc('settings/categories').onSnapshot(snap=>{
+    if(want('categories')) db.doc('settings/categories').onSnapshot(snap=>{
       state.data.categories = normalizeCategories(snap.exists ? snap.data().items : null);
       render();
     }, ()=>{});
-    db.doc('settings/competitors').onSnapshot(snap=>{
+    if(want('competitors')) db.doc('settings/competitors').onSnapshot(snap=>{
       state.data.competitorProducts = normalizeCompetitorProducts(snap.exists ? snap.data().items : null);
       render();
     }, ()=>{});
-    db.doc('settings/orders').onSnapshot(snap=>{
+    if(want('orders')) db.doc('settings/orders').onSnapshot(snap=>{
       state.data.ordersEmail = snap.exists ? (snap.data().email || '') : '';
       render();
     }, ()=>{});
-    db.doc('settings/routes').onSnapshot(snap=>{
+    if(want('routes')) db.doc('settings/routes').onSnapshot(snap=>{
       state.data.routes = snap.exists ? routesFromDoc(snap.data()) : null;
       render();
     }, ()=>{});
-    db.doc('settings/managerAuth').onSnapshot(snap=>{
+    if(!only) db.doc('settings/managerAuth').onSnapshot(snap=>{
       state.data.managerAuth = snap.exists ? snap.data() : null;
       render();
     }, ()=>{});
@@ -1590,10 +1873,71 @@ function(t){t.__bidiEngine__=t.prototype.__bidiEngine__=function(t){var r,n,i,a,
         </div>
       </div>`;
   }
+  function secAdminCardHtml(){
+    const meta = state.secMeta;
+    const busy = state.secBusy;
+    const dir = state.data.directory || {};
+    const nAcc = Object.values(dir).filter(d=>d && d.uid).length;
+    const nPend = Object.values(dir).filter(d=>d && !d.uid).length;
+    const ma = state.data.managerAuth || {};
+    const hashesLeft = (state.data.vendors||[]).some(v=>v.passwordHash) || (state.data.suppliers||[]).some(x=>x.passwordHash) || (state.data.orderUsers||[]).some(x=>x.passwordHash);
+    const msg = state.secMsg ? `<div class="hint" style="margin:0;">${esc(state.secMsg)}</div>` : '';
+    if(state.secure){
+      return `
+      <div class="card stack" style="gap:10px;">
+        <div class="section-title" style="margin:0;">Login individual</div>
+        <div class="hint" style="margin:0;"><span class="chip status-good">Ativo</span> Cada pessoa entra com a sua conta e vê só o que o seu perfil permite. ${nAcc} acesso(s) ativo(s)${nPend ? `, ${nPend} sem password` : ''}.</div>
+        <div class="hint" style="margin:0;">Para trocar a password de um vendedor, fornecedor ou utilizador de encomendas, use "Repor password" na respetiva lista. A sua password altera-se abaixo, em "Alterar password".</div>
+        ${msg}
+        ${busy ? `<div class="hint" style="margin:0;">${esc(busy)}</div>` : `
+        <div class="row-wrap" style="gap:8px;">
+          ${hashesLeft ? (state.secCleanConfirm
+            ? `<button class="btn btn-primary btn-sm" onclick="App.secCleanHashes()">Confirmar: apagar passwords antigas</button><button class="btn btn-ghost btn-sm" onclick="App.secCleanCancel()">Cancelar</button>`
+            : `<button class="btn btn-secondary btn-sm" onclick="App.secCleanHashes()">Apagar passwords antigas (depois de tudo a funcionar)</button>`) : `<span class="chip status-good">Passwords antigas apagadas</span>`}
+          ${hashesLeft ? `<button class="btn btn-ghost btn-sm" onclick="App.secRollback()">Voltar ao login antigo (emergência)</button>` : ''}
+        </div>`}
+      </div>`;
+    }
+    const prepared = !!(meta && meta.managerUid);
+    return `
+      <div class="card stack" style="gap:10px;">
+        <div class="section-title" style="margin:0;">Login individual (segurança)</div>
+        <div class="hint" style="margin:0;">Hoje qualquer aparelho com a app lê e escreve tudo. Com o login individual, cada vendedor, fornecedor e utilizador de encomendas entra com a sua própria conta, e a base de dados passa a limitar o que cada um vê e grava. As passwords atuais continuam a funcionar.</div>
+        <div class="field">
+          <label for="secMgrEmail">Email do gestor (serve para entrar e recuperar a password)</label>
+          <input type="email" id="secMgrEmail" inputmode="email" autocomplete="off" placeholder="o.seu@email.com" value="${esc(state.secEmailDraft || '')}" oninput="App.secEmailInput(this.value)" />
+        </div>
+        ${prepared ? `<div class="hint" style="margin:0;"><span class="chip status-good">Contas preparadas</span> ${nAcc} acesso(s) criado(s)${nPend ? `, ${nPend} sem password` : ''}.</div>` : ''}
+        ${!ma.passwordHash ? `<div class="hint" style="margin:0; color:var(--status-warn-fg);">Defina primeiro a password do gestor.</div>` : ''}
+        ${msg}
+        ${busy ? `<div class="hint" style="margin:0;">${esc(busy)}</div>` : `
+        <div class="row-wrap" style="gap:8px;">
+          <button class="btn btn-secondary btn-sm" onclick="App.secMigrate()">${prepared ? '1. Atualizar contas' : '1. Preparar contas'}</button>
+          <button class="btn btn-primary btn-sm" ${prepared ? '' : 'disabled'} onclick="App.secActivateNow()">2. Ativar login individual</button>
+        </div>
+        <div class="hint" style="margin:0;">O passo 2 descarrega uma cópia de segurança e muda a app para o novo modo. Só o faça depois de as regras da base de dados estarem publicadas.</div>`}
+      </div>`;
+  }
   function mgrSecurityCardHtml(){
     const a = state.data.managerAuth || {};
     const shown = state.mgrRecoveryKeyShown;
-    return `
+    if(state.secure){
+      return secAdminCardHtml() + `
+      <div class="card stack" style="gap:10px;">
+        <div class="section-title" style="margin:0;">Segurança do gestor</div>
+        <div class="row-wrap" style="gap:8px;">
+          <button class="btn btn-secondary btn-sm" onclick="App.mgrTogglePw()">${state.mgrPwEdit ? 'Cancelar' : 'Alterar password'}</button>
+        </div>
+        <div class="hint" style="margin:0;">Se se esquecer da password, no login de gestor use "Esqueci a password": é enviado um link para o seu email.</div>
+        <div style="border-top:1px solid var(--border);"></div>
+        ${backupSectionHtml()}
+        ${state.mgrPwEdit ? `
+        <div class="field"><label for="mgrPwNew">Nova password</label><input type="password" id="mgrPwNew" autocomplete="new-password" value="${esc(state.mgrPwNew)}" oninput="state_mgrPw('new', this.value)" /></div>
+        <div class="field"><label for="mgrPwConfirm">Confirmar nova password</label><input type="password" id="mgrPwConfirm" autocomplete="new-password" value="${esc(state.mgrPwConfirm)}" oninput="state_mgrPw('confirm', this.value)" /></div>
+        <div class="row-wrap" style="gap:8px;"><button class="btn btn-primary btn-sm" onclick="App.mgrSavePw()">Guardar password</button></div>` : ''}
+      </div>`;
+    }
+    return secAdminCardHtml() + `
       <div class="card stack" style="gap:10px;">
         <div class="section-title" style="margin:0;">Segurança do gestor</div>
         <div class="row-wrap" style="justify-content:space-between; align-items:center;">
@@ -1691,6 +2035,14 @@ function(t){t.__bidiEngine__=t.prototype.__bidiEngine__=function(t){var r,n,i,a,
     }
   }
   async function updateVendorPassword(id, hash, salt){
+    if(state.secure){
+      const v0 = vendorById(id);
+      await secProvision('v', id, (v0 && v0.name) || '', salt || (v0 && v0.name) || '', hash);
+      const p2 = { passwordHash: null, passSalt: salt || (v0 && v0.name) || '', hasAccount: true };
+      try{ await db.collection('vendors').doc(id).update(p2); }catch(e){}
+      if(v0) Object.assign(v0, p2);
+      return;
+    }
     const patch = { passwordHash: hash };
     if(salt) patch.passSalt = salt; // texto usado no hash; não muda se o vendedor for renomeado
     if(state.dbMode==='live'){
@@ -1719,10 +2071,11 @@ function(t){t.__bidiEngine__=t.prototype.__bidiEngine__=function(t){var r,n,i,a,
     if(!v) return false;
     const patch = { name:newName };
     // a password foi criada com o nome antigo: guardar esse "sal" para continuar a funcionar
-    if(v.passwordHash && !v.passSalt) patch.passSalt = v.name;
+    if((v.passwordHash || v.hasAccount) && !v.passSalt) patch.passSalt = v.name;
     if(state.dbMode==='live'){
       await db.collection('vendors').doc(id).update(patch);
     }
+    if(state.secure) await secRenameAccess('v', id, newName);
     Object.assign(v, patch);
     if(state.dbMode==='offline') saveOfflineStore();
     return true;
@@ -2610,23 +2963,33 @@ function(t){t.__bidiEngine__=t.prototype.__bidiEngine__=function(t){var r,n,i,a,
   function supplierById(id){ return (state.data.suppliers||[]).find(x=>x.id===id); }
   function supplierProductsOf(name){ const k = supKey(name); return k ? (state.data.products||[]).filter(p=>supKey(p.supplier)===k) : []; }
   async function addSupplier(name, hash, salt){
-    const body = { name, passwordHash:hash, passSalt:salt, createdAt: nowIso() };
+    const body = { name, passwordHash: state.secure ? null : hash, passSalt:salt, createdAt: nowIso() };
     let id;
     if(state.dbMode==='live'){
       const ref = await db.collection('suppliers').add(body); id = ref.id;
       if(!supplierById(id)) state.data.suppliers.push({ id, ...body });
+      if(state.secure){ try{ await secProvision('s', id, name, salt, hash); }catch(e){ try{ await db.collection('suppliers').doc(id).delete(); }catch(_){} state.data.suppliers = state.data.suppliers.filter(x=>x.id!==id); throw e; } }
     }else{
       id = uid(); state.data.suppliers.push({ id, ...body }); saveOfflineStore();
     }
     return id;
   }
   async function updateSupplierPassword(id, hash, salt){
+    if(state.secure){
+      const x0 = supplierById(id);
+      await secProvision('s', id, (x0 && x0.name) || '', salt, hash);
+      const p2 = { passwordHash:null, passSalt:salt };
+      try{ await db.collection('suppliers').doc(id).update(p2); }catch(e){}
+      if(x0) Object.assign(x0, p2);
+      return;
+    }
     const patch = { passwordHash:hash, passSalt:salt };
     if(state.dbMode==='live'){ try{ await db.collection('suppliers').doc(id).update(patch); }catch(e){} }
     const x = supplierById(id); if(x) Object.assign(x, patch);
     if(state.dbMode==='offline') saveOfflineStore();
   }
   async function removeSupplier(id){
+    if(state.secure) await secRemoveAccess('s', id);
     if(state.dbMode==='live'){ try{ await db.collection('suppliers').doc(id).delete(); }catch(e){} }
     state.data.suppliers = (state.data.suppliers||[]).filter(x=>x.id!==id);
     if(state.dbMode==='offline') saveOfflineStore();
@@ -2836,23 +3199,33 @@ function(t){t.__bidiEngine__=t.prototype.__bidiEngine__=function(t){var r,n,i,a,
   /* ============ UTILIZADOR DE ENCOMENDAS (criado pelo gestor) ============ */
   function ordersUserById(id){ return (state.data.orderUsers||[]).find(x=>x.id===id); }
   async function addOrdersUser(name, hash, salt){
-    const body = { name, passwordHash:hash, passSalt:salt, createdAt: nowIso() };
+    const body = { name, passwordHash: state.secure ? null : hash, passSalt:salt, createdAt: nowIso() };
     let id;
     if(state.dbMode==='live'){
       const ref = await db.collection('orderUsers').add(body); id = ref.id;
       if(!ordersUserById(id)) state.data.orderUsers.push({ id, ...body });
+      if(state.secure){ try{ await secProvision('o', id, name, salt, hash); }catch(e){ try{ await db.collection('orderUsers').doc(id).delete(); }catch(_){} state.data.orderUsers = state.data.orderUsers.filter(x=>x.id!==id); throw e; } }
     }else{
       id = uid(); state.data.orderUsers.push({ id, ...body }); saveOfflineStore();
     }
     return id;
   }
   async function updateOrdersUserPassword(id, hash, salt){
+    if(state.secure){
+      const x0 = ordersUserById(id);
+      await secProvision('o', id, (x0 && x0.name) || '', salt, hash);
+      const p2 = { passwordHash:null, passSalt:salt };
+      try{ await db.collection('orderUsers').doc(id).update(p2); }catch(e){}
+      if(x0) Object.assign(x0, p2);
+      return;
+    }
     const patch = { passwordHash:hash, passSalt:salt };
     if(state.dbMode==='live'){ try{ await db.collection('orderUsers').doc(id).update(patch); }catch(e){} }
     const x = ordersUserById(id); if(x) Object.assign(x, patch);
     if(state.dbMode==='offline') saveOfflineStore();
   }
   async function removeOrdersUser(id){
+    if(state.secure) await secRemoveAccess('o', id);
     if(state.dbMode==='live'){ try{ await db.collection('orderUsers').doc(id).delete(); }catch(e){} }
     state.data.orderUsers = (state.data.orderUsers||[]).filter(x=>x.id!==id);
     if(state.dbMode==='offline') saveOfflineStore();
@@ -3277,12 +3650,13 @@ function(t){t.__bidiEngine__=t.prototype.__bidiEngine__=function(t){var r,n,i,a,
                 <button class="vendor-pick-btn" onclick="App.pickVendorFromList('${v.id}')">${esc(v.name)}</button>
               `).join('') : `<p class="hint">Ainda não há vendedores registados. Adicione o seu nome abaixo.</p>`}
             </div>
+            ${state.secure ? `<div class="hint">Não aparece na lista? Peça ao gestor para criar o seu acesso.</div>` : `
             <div class="divider">novo na equipa</div>
             <div class="field">
               <label for="newVendorName">O seu nome</label>
               <input id="newVendorName" type="text" placeholder="ex: Amélia Cossa" />
             </div>
-            <button class="btn btn-primary btn-block" onclick="App.addVendorAndEnter()">${icon('plus')} Continuar</button>
+            <button class="btn btn-primary btn-block" onclick="App.addVendorAndEnter()">${icon('plus')} Continuar</button>`}
             <button class="btn btn-ghost" onclick="App.backToChoice()">← Voltar</button>
           </div>
         </div>
@@ -3422,6 +3796,33 @@ function(t){t.__bidiEngine__=t.prototype.__bidiEngine__=function(t){var r,n,i,a,
             <button class="btn btn-ghost" onclick="App.backToChoice()">← Voltar</button>
           </div>
         </div>`;
+    }
+    if(state.secure && state.loginStep==='managerPassword'){
+      let savedEmail = ''; try{ savedEmail = localStorage.getItem(SEC_MGR_EMAIL_LS) || ''; }catch(e){}
+      return `
+        <div class="login-wrap">
+          <div class="login-hero">
+            <span class="brand-mark">${logoImg()}</span>
+            <h1>Gestor(a)</h1>
+            <p>Entre com o seu email e a password de gestor.</p>
+          </div>
+          <div class="card stack">
+            <div class="field">
+              <label for="mgrLoginEmail">Email</label>
+              <input type="email" id="mgrLoginEmail" inputmode="email" autocomplete="username" placeholder="o.seu@email.com" value="${esc(state.mgrLoginEmailDraft || savedEmail)}" />
+            </div>
+            <div class="field">
+              <label for="mgrLoginPass">Password</label>
+              <input type="password" id="mgrLoginPass" placeholder="••••••" autocomplete="current-password" onkeydown="if(event.key==='Enter'){App.submitManagerPassword()}" />
+            </div>
+            ${state.mgrLoginError ? `<div class="hint" style="color:var(--status-bad-fg);">${esc(state.mgrLoginError)}</div>` : ''}
+            ${state.mgrLoginInfo ? `<div class="hint" style="color:var(--status-good-fg);">${esc(state.mgrLoginInfo)}</div>` : ''}
+            <button class="btn btn-primary btn-block" onclick="App.submitManagerPassword()">Entrar</button>
+            <button class="btn btn-ghost btn-sm" onclick="App.secSendReset()">Esqueci a password (enviar link por email)</button>
+            <button class="btn btn-ghost" onclick="App.backToChoice()">← Voltar</button>
+          </div>
+        </div>
+      `;
     }
     if(state.loginStep==='managerPassword'){
       const hasPassword = !!(state.data.managerAuth && state.data.managerAuth.passwordHash);
@@ -5961,9 +6362,10 @@ function(t){t.__bidiEngine__=t.prototype.__bidiEngine__=function(t){var r,n,i,a,
           <div class="section-title">Adicionar vendedor</div>
           <div class="row-wrap">
             <input type="text" id="mgrNewVendorName" placeholder="Nome do vendedor" style="flex:1; min-width:160px; padding:9px 11px; border:1px solid var(--border); border-radius:8px; background:var(--surface); color:var(--ink); font-family:inherit;" />
+            ${state.secure ? `<input type="text" id="mgrNewVendorPass" placeholder="Password provisória" autocomplete="off" style="flex:1; min-width:140px; padding:9px 11px; border:1px solid var(--border); border-radius:8px; background:var(--surface); color:var(--ink); font-family:inherit; font-size:14px;" />` : ''}
             <button class="btn btn-primary btn-sm" onclick="App.mgrAddVendor()">Adicionar</button>
           </div>
-          <div class="hint">O vendedor define a sua própria password no primeiro acesso.</div>
+          <div class="hint">${state.secure ? 'Defina uma password provisória e comunique-a ao vendedor (por WhatsApp, por exemplo).' : 'O vendedor define a sua própria password no primeiro acesso.'}</div>
         </div>
         ${list.length ? `<div class="stack" style="gap:8px;">
           ${list.map(v=>{
@@ -5974,7 +6376,7 @@ function(t){t.__bidiEngine__=t.prototype.__bidiEngine__=function(t){var r,n,i,a,
               <div class="client-card" style="align-items:flex-start; flex-wrap:wrap;">
                 <div>
                   <div class="client-name">${esc(v.name)}</div>
-                  <div class="client-recency">${s.count ? `${s.count} visita(s) · última ${fmtRecency(s.last)}` : 'ainda sem visitas'}${!v.passwordHash ? ' · <span class="chip status-warn">sem password definida</span>' : ''}</div>
+                  <div class="client-recency">${s.count ? `${s.count} visita(s) · última ${fmtRecency(s.last)}` : 'ainda sem visitas'}${(!v.passwordHash && !v.hasAccount) ? ' · <span class="chip status-warn">sem password definida</span>' : ''}</div>
                 </div>
                 <div class="row-wrap" style="gap:6px; flex:none;">
                   <button class="btn btn-ghost btn-sm" onclick="App.mgrToggleEditVendor('${v.id}')">${editOpen ? 'Cancelar' : 'Editar nome e WhatsApp'}</button>
@@ -7411,7 +7813,11 @@ function(t){t.__bidiEngine__=t.prototype.__bidiEngine__=function(t){var r,n,i,a,
       const n = state.mgrPwNew || '', c = state.mgrPwConfirm || '';
       if(n.length < 4){ showToast('A password deve ter pelo menos 4 caracteres.'); return; }
       if(n !== c){ showToast('As passwords não coincidem.'); return; }
-      await saveManagerAuth({ passwordHash: await hashPassword(n, 'gestor-visitas-em-campo'), updatedAt: nowIso() });
+      if(state.secure){
+        await firebase.auth().currentUser.updatePassword(await hashPassword(n, 'gestor-visitas-em-campo'));
+      }else{
+        await saveManagerAuth({ passwordHash: await hashPassword(n, 'gestor-visitas-em-campo'), updatedAt: nowIso() });
+      }
       state.mgrPwEdit = false; state.mgrPwNew = ''; state.mgrPwConfirm = ''; showToast('Password do gestor alterada.'); renderView();
     },
     mgrToggleOrdersEmail(){
@@ -7547,6 +7953,13 @@ function(t){t.__bidiEngine__=t.prototype.__bidiEngine__=function(t){var r,n,i,a,
     },
     async submitSupplierPassword(){
       const ps = state.loginPendingSupplier; if(!ps) return;
+      if(state.secure){
+        const pass = document.getElementById('supLoginPass')?.value || '';
+        if(!pass){ state.supLoginError = 'Introduza a password.'; render(); return; }
+        const err = await secPasswordLogin('s', ps.id, pass, 'fornecedor:' + ps.name);
+        if(err){ state.supLoginError = err; render(); }
+        return;
+      }
       const x = supplierById(ps.id);
       const pass = document.getElementById('supLoginPass')?.value || '';
       if(!x){ state.supLoginError = 'Este acesso já não existe.'; render(); return; }
@@ -7566,6 +7979,13 @@ function(t){t.__bidiEngine__=t.prototype.__bidiEngine__=function(t){var r,n,i,a,
     },
     async submitOrdersPassword(){
       const po = state.loginPendingOrders; if(!po) return;
+      if(state.secure){
+        const pass = document.getElementById('ordLoginPass')?.value || '';
+        if(!pass){ state.ordLoginError = 'Introduza a password.'; render(); return; }
+        const err = await secPasswordLogin('o', po.id, pass, 'encomendas:' + po.name);
+        if(err){ state.ordLoginError = err; render(); }
+        return;
+      }
       const x = ordersUserById(po.id);
       const pass = document.getElementById('ordLoginPass')?.value || '';
       if(!x){ state.ordLoginError = 'Este acesso já não existe.'; render(); return; }
@@ -7705,6 +8125,16 @@ function(t){t.__bidiEngine__=t.prototype.__bidiEngine__=function(t){var r,n,i,a,
       await removeSupplier(id); state.mgrSupDelId = null; showToast('Acesso removido.'); renderView();
     },
     async submitManagerPassword(){
+      if(state.secure){
+        const email = (document.getElementById('mgrLoginEmail')?.value || '').trim().toLowerCase();
+        const pass = document.getElementById('mgrLoginPass')?.value || '';
+        state.mgrLoginEmailDraft = email; state.mgrLoginInfo = null;
+        if(!EMAIL_RE.test(email)){ state.mgrLoginError = 'Escreva o email do gestor.'; render(); return; }
+        if(!pass){ state.mgrLoginError = 'Introduza a password.'; render(); return; }
+        const err = await secManagerLogin(email, pass);
+        if(err){ state.mgrLoginError = err; render(); }
+        return;
+      }
       const hasPassword = !!(state.data.managerAuth && state.data.managerAuth.passwordHash);
       const pass = document.getElementById('mgrLoginPass')?.value || '';
       if(hasPassword){
@@ -7730,6 +8160,7 @@ function(t){t.__bidiEngine__=t.prototype.__bidiEngine__=function(t){var r,n,i,a,
     pickVendorFromList(id){
       const v = vendorById(id);
       if(!v) return;
+      if(state.secure && !v.hasAccount){ showToast('O seu acesso ainda não está ativo. Peça ao gestor para definir a password.'); return; }
       state.loginPendingVendor = { id:v.id, name:v.name, existingHash: v.passwordHash || null, salt: v.passSalt || v.name };
       state.loginPasswordError = null;
       state.loginStep = 'password';
@@ -7749,6 +8180,13 @@ function(t){t.__bidiEngine__=t.prototype.__bidiEngine__=function(t){var r,n,i,a,
     async submitLoginPassword(){
       const pending = state.loginPendingVendor;
       if(!pending) return;
+      if(state.secure){
+        const pass = document.getElementById('loginPass')?.value || '';
+        if(!pass){ state.loginPasswordError = 'Introduza a password.'; render(); return; }
+        const err = await secPasswordLogin('v', pending.id, pass, pending.name);
+        if(err){ state.loginPasswordError = err; render(); }
+        return;
+      }
       const pass = document.getElementById('loginPass')?.value || '';
       const isNew = !pending.existingHash;
       if(!pass){ state.loginPasswordError='Introduza a password.'; render(); return; }
@@ -7783,7 +8221,77 @@ function(t){t.__bidiEngine__=t.prototype.__bidiEngine__=function(t){var r,n,i,a,
       state.loginStep='choose'; state.mgrLoginError=null;
       state.view='dashboard'; render();
     },
-    logout(){ state.mgrRecoveryKeyShown=''; state.mgrPwEdit=false; state.mgrPwNew=''; state.mgrPwConfirm=''; clearSession(); },
+    async secSendReset(){
+      const email = (document.getElementById('mgrLoginEmail')?.value || '').trim().toLowerCase();
+      state.mgrLoginEmailDraft = email; state.mgrLoginError = null; state.mgrLoginInfo = null;
+      if(!EMAIL_RE.test(email)){ state.mgrLoginError = 'Escreva primeiro o seu email, acima.'; render(); return; }
+      const msg = 'Se este email for o do gestor, enviámos um link para definir uma nova password (veja também o spam).';
+      try{ await firebase.auth().sendPasswordResetEmail(email); state.mgrLoginInfo = msg; }
+      catch(e){
+        if(e && e.code==='auth/network-request-failed') state.mgrLoginError = 'Sem ligação à internet.';
+        else state.mgrLoginInfo = msg;
+      }
+      render();
+    },
+    secCleanCancel(){ state.secCleanConfirm = false; renderView(); },
+    secEmailInput(v){ state.secEmailDraft = v; },
+    async secMigrate(){
+      if(state.secBusy) return;
+      const email = (document.getElementById('secMgrEmail')?.value || '').trim().toLowerCase();
+      state.secEmailDraft = email;
+      if(!EMAIL_RE.test(email)){ showToast('Escreva o email do gestor.'); return; }
+      state.secBusy = 'A criar contas…'; state.secMsg = null; renderView();
+      try{
+        const r = await secMigrateAll(email);
+        state.secMsg = 'Contas criadas: ' + r.made + (r.pending ? ' · ' + r.pending + ' acesso(s) sem password (defina em Repor password)' : '') + '.';
+        try{ localStorage.setItem(SEC_MGR_EMAIL_LS, email); }catch(e){}
+      }catch(e){ console.error('secMigrate', e); state.secMsg = 'Erro: ' + secErrMsg(e); }
+      state.secBusy = null; renderView();
+    },
+    async secActivateNow(){
+      if(state.secBusy) return;
+      const email = (document.getElementById('secMgrEmail')?.value || state.secEmailDraft || '').trim().toLowerCase();
+      if(!EMAIL_RE.test(email)){ showToast('Escreva o email do gestor.'); return; }
+      state.secBusy = 'A ativar…'; state.secMsg = null; renderView();
+      try{ await secActivate(email); return; }
+      catch(e){ console.error('secActivate', e); state.secMsg = 'Erro: ' + secErrMsg(e); }
+      state.secBusy = null; renderView();
+    },
+    async secRollback(){
+      if(state.secBusy) return;
+      state.secBusy = 'A voltar ao login antigo…'; renderView();
+      try{
+        await db.doc('directory/_meta').update({ secure:false, rolledBackAt: nowIso() });
+        try{ localStorage.setItem(SEC_LS, '0'); }catch(e){}
+        showToast('Login antigo reposto. Os outros aparelhos voltam ao normal ao reabrir a app.');
+        await new Promise(r=>setTimeout(r, 400));
+        location.reload();
+      }catch(e){ state.secMsg = 'Erro: ' + secErrMsg(e); state.secBusy = null; renderView(); }
+    },
+    async secCleanHashes(){
+      if(state.secBusy) return;
+      if(!state.secCleanConfirm){ state.secCleanConfirm = true; renderView(); return; }
+      state.secCleanConfirm = false; state.secBusy = 'A apagar passwords antigas…'; renderView();
+      try{
+        for(const v of (state.data.vendors||[])){ if(v.passwordHash) await db.collection('vendors').doc(v.id).update({ passwordHash:null }); }
+        for(const x of (state.data.suppliers||[])){ if(x.passwordHash) await db.collection('suppliers').doc(x.id).update({ passwordHash:null }); }
+        for(const x of (state.data.orderUsers||[])){ if(x.passwordHash) await db.collection('orderUsers').doc(x.id).update({ passwordHash:null }); }
+        state.secMsg = 'Passwords antigas apagadas. O login antigo já não é possível.';
+      }catch(e){ state.secMsg = 'Erro: ' + secErrMsg(e); }
+      state.secBusy = null; renderView();
+    },
+    logout(){
+      if(state.secure && db && db.isFirebase){
+        if(typeof navigator!=='undefined' && navigator.onLine===false){ showToast('Sem internet: ligue-se antes de sair, para não perder registos por enviar.'); return; }
+        (async()=>{
+          try{ await db.flush(); }catch(e){}
+          try{ localStorage.removeItem('visitasEmCampo.session'); localStorage.removeItem(SEC_ROLE_LS); }catch(e){}
+          try{ await firebase.auth().signOut(); }catch(e){}
+          location.reload();
+        })();
+        return;
+      }
+      state.mgrRecoveryKeyShown=''; state.mgrPwEdit=false; state.mgrPwNew=''; state.mgrPwConfirm=''; clearSession(); },
 
     startNewVisit(){ state.nv = { clientId:null, gps:null, gpsStatus:null, gpsErr:null, status:null, newClientOpen:false, newClientGps:null, newClientGpsStatus:null }; goto('newVisit'); },
     startVisitFor(clientId){
@@ -8190,6 +8698,16 @@ function(t){t.__bidiEngine__=t.prototype.__bidiEngine__=function(t){var r,n,i,a,
       const input = document.getElementById('mgrNewVendorName');
       const name = input ? input.value.trim() : '';
       if(!name){ showToast('Indique o nome do vendedor.'); return; }
+      if(state.secure){
+        const pass = document.getElementById('mgrNewVendorPass')?.value || '';
+        if(pass.length < 4){ showToast('Defina uma password provisória (mínimo 4 caracteres).'); return; }
+        if(state.data.vendors.some(x=>x.name.trim().toLowerCase()===name.toLowerCase())){ showToast('Já existe um vendedor com esse nome.'); return; }
+        const id = await addVendor(name);
+        try{ await updateVendorPassword(id, await hashPassword(pass, name), name); }
+        catch(e){ try{ await db.collection('vendors').doc(id).delete(); }catch(_){} state.data.vendors = state.data.vendors.filter(x=>x.id!==id); throw e; }
+        showToast('Vendedor criado. Comunique-lhe a password provisória.');
+        renderView(); return;
+      }
       await addVendor(name);
       showToast('Vendedor adicionado.');
       renderView();
@@ -8732,6 +9250,10 @@ function(t){t.__bidiEngine__=t.prototype.__bidiEngine__=function(t){var r,n,i,a,
     mgrSaveAgenda(){ return saveMgrAgenda(); },
   };
   App.saveAgenda = saveAgenda;
+  ['mgrAddVendor','mgrSubmitResetPassword','mgrAddSupplier','mgrSupSubmitReset','mgrAddOrdersUser','mgrOrdSubmitReset','mgrSavePw','mgrSaveVendorName','mgrSupDelete','mgrOrdDelete'].forEach(k=>{
+    const f = App[k]; if(typeof f!=='function') return;
+    App[k] = async function(...a){ try{ return await f.apply(this, a); }catch(e){ console.error(k, e); showToast(secErrMsg(e)); } };
+  });
   window.App = App;
 
   /* ============ BOOT ============ */
