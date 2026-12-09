@@ -870,7 +870,7 @@ function(t){t.__bidiEngine__=t.prototype.__bidiEngine__=function(t){var r,n,i,a,
     mgrLoginError:null, mgrRecError:null, recKeyDraft:'', mgrRecoveryKeyShown:'', mgrRecEmailEdit:false, mgrRecEmailDraft:'', mgrPwEdit:false, mgrPwNew:'', mgrPwConfirm:'',
     mgrResetOpenId:null,
     mgrProdSupplier:'',
-    mcImport:null, mcSearch:'',
+    mcImport:null, mcSearch:'', mcCanal:'', mcTipo:'', mcFreq:'', mcEstado:'', mcBairro:'', mcCidade:'',
     mgrCatOpen:false, mgrCatNew:'', mgrCatEditIdx:null, mgrCatDraft:'', mgrCatDelIdx:null,
     mgrReportExportOpen:false, mgrReportExporting:false,
     mgrCompCanal:'', mgrCompTipo:'', mgrCompCat:'', mgrCompListCat:'', mgrCompListName:'',
@@ -6159,13 +6159,63 @@ function(t){t.__bidiEngine__=t.prototype.__bidiEngine__=function(t){var r,n,i,a,
     { key:'lng', label:'Longitude', w:12, aliases:['longitude','lng','long','lon'] },
   ];
   function normKey(s){ return String(s==null?'':s).normalize('NFD').replace(/[̀-ͯ]/g,'').toLowerCase().replace(/[^a-z0-9]+/g,' ').trim(); }
+  function mcActiveFilters(){
+    return ['mcVendor','mcCanal','mcTipo','mcFreq','mcEstado','mcBairro','mcCidade'].filter(k=>state[k]).length;
+  }
   function clientsFilteredForView(){
     const input = document.getElementById('mcBusca');
     const q = ((input ? input.value : state.mcSearch) || '').trim().toLowerCase();
+    const visited = new Set(state.data.visits.map(v=>v.clientId));
+    const nk = x => normKey(x);
     return state.data.clients
       .filter(c => !state.mcVendor || (state.mcVendor==='__none' ? !c.vendorId : c.vendorId===state.mcVendor))
+      .filter(c => !state.mcCanal || (state.mcCanal==='__none' ? !(c.channel && CHANNEL_META[c.channel]) : c.channel===state.mcCanal))
+      .filter(c => !state.mcTipo || (state.mcTipo==='__none' ? !c.establishmentType : nk(c.establishmentType)===nk(state.mcTipo)))
+      .filter(c => !state.mcFreq || (state.mcFreq==='__none' ? !(c.visitFrequency && FREQ_META[c.visitFrequency]) : c.visitFrequency===state.mcFreq))
+      .filter(c => !state.mcEstado || (state.mcEstado==='visitado' ? visited.has(c.id) : !visited.has(c.id)))
+      .filter(c => !state.mcBairro || (state.mcBairro==='__none' ? !String(c.neighborhood||'').trim() : nk(c.neighborhood)===nk(state.mcBairro)))
+      .filter(c => !state.mcCidade || (state.mcCidade==='__none' ? !String(c.city||'').trim() : nk(c.city)===nk(state.mcCidade)))
       .filter(c => !q || [c.name, c.address, c.neighborhood, c.city, c.contactName, c.clientNumber].some(v => (v||'').toLowerCase().includes(q)))
       .sort((a,b)=>a.name.localeCompare(b.name));
+  }
+  function mcDistinct(field){
+    const m = new Map();
+    state.data.clients.forEach(c=>{ const v = String(c[field]||'').trim(); if(v){ const k = normKey(v); if(k && !m.has(k)) m.set(k, v); } });
+    return [...m.values()].sort((a,b)=>a.localeCompare(b));
+  }
+  function mcFiltersHtml(){
+    const sel = (id, label, cur, opts, key) => `
+      <div class="field" style="margin:0; min-width:140px; flex:1;">
+        <label for="${id}">${label}</label>
+        <select id="${id}" onchange="App.mcSetFilter('${key}', this.value)">
+          ${opts.map(([v,l])=>`<option value="${esc(v)}" ${String(cur||'')===String(v)?'selected':''}>${esc(l)}</option>`).join('')}
+        </select>
+      </div>`;
+    const canais = [['','Todos'], ...Object.entries(CHANNEL_META).map(([k,m])=>[k,m.label]), ['__none','Sem canal definido']];
+    const tipoBase = state.mcCanal && ESTABLISHMENT_TYPES[state.mcCanal] ? ESTABLISHMENT_TYPES[state.mcCanal] : [].concat(...Object.values(ESTABLISHMENT_TYPES));
+    const tipoSet = new Map(); tipoBase.forEach(t=>tipoSet.set(normKey(t), t));
+    if(!state.mcCanal) mcDistinct('establishmentType').forEach(t=>{ if(!tipoSet.has(normKey(t))) tipoSet.set(normKey(t), t); });
+    if(state.mcTipo && state.mcTipo!=='__none' && !tipoSet.has(normKey(state.mcTipo))) tipoSet.set(normKey(state.mcTipo), state.mcTipo);
+    const tipos = [['','Todos'], ...[...tipoSet.values()].sort((a,b)=>a.localeCompare(b)).map(t=>[t,t]), ['__none','Não definido']];
+    const freqs = [['','Todas'], ...Object.entries(FREQ_META), ['__none','Sem frequência']];
+    const estados = [['','Todos'], ['visitado','Já visitados'], ['nunca','Nunca visitados']];
+    const bairros = [['','Todos'], ...mcDistinct('neighborhood').map(x=>[x,x]), ['__none','Sem bairro']];
+    const cidades = [['','Todas'], ...mcDistinct('city').map(x=>[x,x]), ['__none','Sem cidade']];
+    return `
+      <div class="card stack" style="gap:10px;">
+        <div class="row-wrap" style="justify-content:space-between; align-items:center; gap:8px;">
+          <div class="section-title" style="margin:0;">Filtros</div>
+          <button class="btn btn-ghost btn-sm" ${mcActiveFilters()||state.mcSearch ? '' : 'disabled'} onclick="App.mcClearFilters()">Limpar filtros</button>
+        </div>
+        <div class="row-wrap" style="gap:10px; align-items:flex-end;">
+          ${sel('mcCanalFilter','Canal',state.mcCanal,canais,'mcCanal')}
+          ${sel('mcTipoFilter','Tipo de estabelecimento',state.mcTipo,tipos,'mcTipo')}
+          ${sel('mcFreqFilter','Frequência de visitas',state.mcFreq,freqs,'mcFreq')}
+          ${sel('mcEstadoFilter','Estado',state.mcEstado,estados,'mcEstado')}
+          ${sel('mcBairroFilter','Bairro',state.mcBairro,bairros,'mcBairro')}
+          ${sel('mcCidadeFilter','Cidade',state.mcCidade,cidades,'mcCidade')}
+        </div>
+      </div>`;
   }
   function clientValidValuesRows(){
     const rows = [[{ v:'Valores aceites na importação', s:'title' }], []];
@@ -6434,7 +6484,7 @@ function(t){t.__bidiEngine__=t.prototype.__bidiEngine__=function(t){var r,n,i,a,
             <button class="btn btn-secondary btn-sm" onclick="document.getElementById('mcImportFile').click()">${icon('plus')} Importar Excel</button>
             <button class="btn btn-ghost btn-sm" onclick="App.mcTemplate()">Modelo (.xlsx)</button>
           </div>
-          <div class="hint" style="margin:0;">A exportação inclui os clientes mostrados na lista (respeita a pesquisa). Na importação aceita .xlsx ou .csv com cabeçalhos como Nome, Endereço, Bairro, Cidade, Canal… — descarregue o modelo para ver as colunas.</div>
+          <div class="hint" style="margin:0;">A exportação inclui os clientes mostrados na lista (respeita a pesquisa e os filtros). Na importação aceita .xlsx ou .csv com cabeçalhos como Nome, Endereço, Bairro, Cidade, Canal… — descarregue o modelo para ver as colunas.</div>
           <input type="file" id="mcImportFile" accept=".xlsx,.csv,text/csv,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" style="display:none;" onchange="App.mcImportPick(this)" />
         </div>
         ${clientImportCardHtml()}
@@ -6449,6 +6499,8 @@ function(t){t.__bidiEngine__=t.prototype.__bidiEngine__=function(t){var r,n,i,a,
             </select>
           </div>
         </div>
+        ${mcFiltersHtml()}
+        <div id="mcCount" class="hint" style="margin:0;"></div>
         <div id="mcResults" class="stack" style="gap:8px;"></div>
       </div>
     `;
@@ -6457,13 +6509,14 @@ function(t){t.__bidiEngine__=t.prototype.__bidiEngine__=function(t){var r,n,i,a,
     const el = document.getElementById('mcResults');
     const input = document.getElementById('mcBusca');
     if(el) el.innerHTML = managerClientListHtml(input ? input.value : '');
+    const cnt = document.getElementById('mcCount');
+    if(cnt){
+      const n = clientsFilteredForView().length, tot = state.data.clients.length;
+      cnt.textContent = (n===tot ? `${tot} cliente(s)` : `${n} de ${tot} cliente(s)`);
+    }
   }
   function managerClientListHtml(filterText){
-    const q = (filterText||'').trim().toLowerCase();
-    const list = state.data.clients
-      .filter(c => !state.mcVendor || (state.mcVendor==='__none' ? !c.vendorId : c.vendorId===state.mcVendor))
-      .filter(c => !q || [c.name, c.address, c.neighborhood, c.city, c.contactName, c.clientNumber].some(v => (v||'').toLowerCase().includes(q)))
-      .sort((a,b)=>a.name.localeCompare(b.name));
+    const list = clientsFilteredForView();
     if(!list.length) return `<div class="empty-state">${icon('clients')}<p>${state.data.clients.length ? 'Nenhum cliente encontrado.' : 'Ainda não há clientes registados pela equipa.'}</p></div>`;
     return list.map(c=>{
       const s = clientStats(c.id);
@@ -8556,7 +8609,17 @@ function(t){t.__bidiEngine__=t.prototype.__bidiEngine__=function(t){var r,n,i,a,
     },
 
     filterClients(){ applyClientFilter(); },
-    mcVendorFilter(v){ state.mcVendor = v || ''; applyManagerClientFilter(); },
+    mcVendorFilter(v){ state.mcVendor = v || ''; renderView(); },
+    mcSetFilter(key, v){
+      state[key] = v || '';
+      if(key==='mcCanal' && state.mcTipo && state.mcTipo!=='__none' && state.mcCanal && state.mcCanal!=='__none'
+         && !(ESTABLISHMENT_TYPES[state.mcCanal]||[]).some(t=>normKey(t)===normKey(state.mcTipo))) state.mcTipo = '';
+      renderView();
+    },
+    mcClearFilters(){
+      state.mcVendor = state.mcCanal = state.mcTipo = state.mcFreq = state.mcEstado = state.mcBairro = state.mcCidade = '';
+      state.mcSearch = ''; renderView();
+    },
     filterManagerClients(){ const i = document.getElementById('mcBusca'); state.mcSearch = i ? i.value : ''; applyManagerClientFilter(); },
     async mcExport(){
       const list = clientsFilteredForView();
