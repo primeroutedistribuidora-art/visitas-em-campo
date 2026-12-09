@@ -1465,6 +1465,12 @@ function(t){t.__bidiEngine__=t.prototype.__bidiEngine__=function(t){var r,n,i,a,
       try{ localStorage.setItem(SEC_ROLE_LS, JSON.stringify({ uid:u.uid, role })); }catch(e){}
       state.secRole = role;
       const s = secSessionFromRole(role);
+      if(!s){
+        try{ localStorage.removeItem('visitasEmCampo.session'); localStorage.removeItem(SEC_ROLE_LS); }catch(e){}
+        try{ await au.signOut(); }catch(e){}
+        location.reload();
+        return;
+      }
       saveSession(s);
       state.view = s.role==='manager' ? 'dashboard' : s.role==='supplier' ? 'sReport' : s.role==='orders' ? 'oDesk' : 'home';
       secSubscribeRole(role);
@@ -1563,6 +1569,62 @@ function(t){t.__bidiEngine__=t.prototype.__bidiEngine__=function(t){var r,n,i,a,
     await db.doc('directory/_meta').set({ secure:false, migratedAt: nowIso(), managerUid: mUid, managerEmailHint: maskEmail(email) });
     return { made, pending };
   }
+  /* ----- Envio automático de encomendas por email: conta "robô" só para o GitHub ler as encomendas ----- */
+  function randomPassword(n){
+    const A = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789';
+    const b = new Uint8Array(n); crypto.getRandomValues(b);
+    return Array.from(b).map(x=>A[x % A.length]).join('');
+  }
+  async function secCreateBot(){
+    const cur = state.data.ordersMail || {};
+    let ver = (cur.botVer || 0) + 1, uid = null, email = null, tries = 0;
+    const pw = randomPassword(28);
+    while(!uid && tries < 8){
+      email = 'bot-encomendas' + (ver > 1 ? '-v' + ver : '') + '@' + SEC_DOMAIN;
+      try{ uid = await secCreateAccount(email, pw); }
+      catch(e){ if(e && e.code==='auth/email-already-in-use'){ ver++; tries++; } else throw e; }
+    }
+    if(!uid) throw Object.assign(new Error('x'), { secMsg:'Não foi possível criar a conta do robô.' });
+    await db.doc('roles/' + uid).set({ role:'bot', name:'Robô de encomendas' });
+    if(cur.botUid && cur.botUid !== uid){ try{ await db.doc('roles/' + cur.botUid).delete(); }catch(e){} }
+    await db.doc('settings/ordersMail').set({ enabled:true, botUid:uid, botEmail:email, botVer:ver, botCreatedAt: nowIso() }, { merge:true });
+    return { email, password: pw };
+  }
+  function ordersMailCardHtml(){
+    const m = state.data.ordersMail || null;
+    const hhmm = '09:00 e 16:00 (hora de Maputo)';
+    if(!state.secure){
+      return `<div class="card stack" style="gap:8px;"><div class="section-title" style="margin:0;">Envio automático por email</div><p class="hint" style="margin:0;">Disponível quando o login individual estiver ativo.</p></div>`;
+    }
+    const creds = state.botCreds;
+    const lastTxt = m && m.lastSentAt ? `${esc(fmtDateTime(m.lastSentAt))} · ${esc(String(m.lastCount || 0))} encomenda(s)` : 'ainda nenhum';
+    return `
+      <div class="card stack" style="gap:10px;">
+        <div class="section-title" style="margin:0;">Envio automático por email</div>
+        <p class="hint" style="margin:0;">Todos os dias às ${hhmm} é enviado para ${esc(ordersEmail().split(',').join(', '))} o resumo das encomendas novas desde o último envio. Se não houver novas, não é enviado nada.</p>
+        ${m && m.botUid ? `
+          <div class="row-wrap" style="gap:8px; align-items:center;">
+            <span class="chip ${m.enabled===false ? 'status-warn' : 'status-good'}">${m.enabled===false ? 'Desligado' : 'Ligado'}</span>
+            <span class="visit-meta">Último envio: ${lastTxt}</span>
+          </div>
+          <div class="row-wrap" style="gap:8px;">
+            <button class="btn btn-secondary btn-sm" onclick="App.ordersMailToggle()">${m.enabled===false ? 'Ligar envio automático' : 'Desligar envio automático'}</button>
+            <button class="btn btn-ghost btn-sm" onclick="App.ordersMailNewBot()">Gerar nova password do robô</button>
+          </div>` : `
+          <div class="row-wrap" style="gap:8px;"><button class="btn btn-primary btn-sm" ${state.botBusy ? 'disabled' : ''} onclick="App.ordersMailNewBot()">${state.botBusy ? 'A criar…' : 'Ativar envio automático'}</button></div>
+          <p class="hint" style="margin:0;">Cria uma conta de leitura para o robô do GitHub que envia os emails.</p>`}
+        ${creds ? `
+          <div class="card stack" style="gap:8px; border-color:var(--accent);">
+            <div class="hint" style="margin:0;">Guarde estes dados agora (a password só é mostrada uma vez) e coloque-os nos "Secrets" do GitHub, como combinado: <b>BOT_EMAIL</b> e <b>BOT_PASSWORD</b>.</div>
+            <div class="mono" style="overflow-wrap:anywhere; font-size:13px;">BOT_EMAIL: ${esc(creds.email)}</div>
+            <div class="mono" style="overflow-wrap:anywhere; font-size:13px;">BOT_PASSWORD: ${esc(creds.password)}</div>
+            <div class="row-wrap" style="gap:8px;">
+              <button class="btn btn-secondary btn-sm" onclick="App.ordersMailCopyCreds()">Copiar</button>
+              <button class="btn btn-ghost btn-sm" onclick="App.ordersMailHideCreds()">Já guardei</button>
+            </div>
+          </div>` : ''}
+      </div>`;
+  }
   function secDownloadBackupFile(data){
     const blob = new Blob([JSON.stringify(data)], { type:'application/json' });
     const a = document.createElement('a');
@@ -1647,6 +1709,10 @@ function(t){t.__bidiEngine__=t.prototype.__bidiEngine__=function(t){var r,n,i,a,
     if(want('orders')) db.doc('settings/orders').onSnapshot(snap=>{
       state.data.ordersEmail = snap.exists ? (snap.data().email || '') : '';
       render();
+    }, ()=>{});
+    if(want('orders')) db.doc('settings/ordersMail').onSnapshot(snap=>{
+      state.data.ordersMail = snap.exists ? snap.data() : null;
+      if(state.session && state.session.role==='manager') render();
     }, ()=>{});
     if(want('routes')) db.doc('settings/routes').onSnapshot(snap=>{
       state.data.routes = snap.exists ? routesFromDoc(snap.data()) : null;
@@ -3286,14 +3352,14 @@ function(t){t.__bidiEngine__=t.prototype.__bidiEngine__=function(t){var r,n,i,a,
     const t = todayDateStr(); const a = state.ordFrom || t, b = state.ordTo || t;
     return a<=b ? { from:a, to:b } : { from:b, to:a };
   }
-  function ordDeskVisits(){
+  function ordDeskVisits(ignoreDeliv){
     const { from, to } = ordDeskRange();
     return state.data.visits.filter(v=>{
       if(!(v.orderItems||[]).length) return false;
       const d = localDateStr(v.timestamp); if(d<from || d>to) return false;
       if(state.ordVendor && v.vendorId!==state.ordVendor) return false;
-      if(state.ordDeliv==='pendente' && isDelivered(v)) return false;
-      if(state.ordDeliv==='entregue' && !isDelivered(v)) return false;
+      if(!ignoreDeliv && state.ordDeliv==='pendente' && isDelivered(v)) return false;
+      if(!ignoreDeliv && state.ordDeliv==='entregue' && !isDelivered(v)) return false;
       return true;
     }).sort((a,b)=> a.timestamp<b.timestamp ? 1 : -1);
   }
@@ -3402,11 +3468,8 @@ function(t){t.__bidiEngine__=t.prototype.__bidiEngine__=function(t){var r,n,i,a,
               </select></div>
           </div>
         </div>
-        <div class="statgrid" style="grid-template-columns:repeat(3,minmax(0,1fr));">
-          <div class="stat-tile"><div class="stat-num mono">${list.length}</div><div class="stat-label">Encomendas</div></div>
-          <div class="stat-tile"><div class="stat-num mono">${list.length - nDel}</div><div class="stat-label">Pendentes</div></div>
-          <div class="stat-tile"><div class="stat-num mono">${nDel}</div><div class="stat-label">Entregues</div></div>
-        </div>
+        ${reportDeliveryHtml(ordDeskVisits(true))}
+        ${deliveryRouteHtml(ordDeskVisits(true))}
         ${list.length ? `
           <div class="card stack" style="gap:10px;">
             <div class="section-title">Total por produto</div>
@@ -4603,7 +4666,7 @@ function(t){t.__bidiEngine__=t.prototype.__bidiEngine__=function(t){var r,n,i,a,
           </div>
           ${filtered ? `<div class="hint">${list.length} de ${all.length} visita(s) no período escolhido.</div>` : ''}
         </div>
-        ${list.length ? `<div class="stack" style="gap:9px;">${list.map(v=>visitCardHtml(v,false,false,true)).join('')}</div>`
+        ${list.length ? `<div class="stack" style="gap:9px;">${list.map(v=>{ const ce = vendorCanEdit(v); return ce ? `<div class="stack" style="gap:0;">${visitCardHtml(v,false,'edit',true)}${state.mgrEditVisitId===v.id ? renderManagerVisitEditForm(v) : ''}</div>` : visitCardHtml(v,false,false,true); }).join('')}</div>`
           : (all.length ? `<div class="empty-state">${icon('history')}<p>Nenhuma visita nas datas escolhidas.</p></div>`
                         : `<div class="empty-state">${icon('history')}<p>Ainda não registou nenhuma visita.</p></div>`)}
       </div>
@@ -4714,6 +4777,78 @@ function(t){t.__bidiEngine__=t.prototype.__bidiEngine__=function(t){var r,n,i,a,
       ${reportBarListHtml('Tempo médio de entrega por vendedor (horas)', rows, 'Ainda sem entregas confirmadas com data neste período.', { total: 1, insideAt: 80, note: 'Quanto menor, mais rápida a entrega.' })}
 
     `;
+  }
+
+  /* ----- Rota de entrega: paragens das encomendas por entregar, ordenadas por proximidade (GPS do cliente); sem GPS vão para o fim ----- */
+  function deliveryRouteStops(visits){
+    const pend = visits.filter(v=>(v.orderItems||[]).length && !isDelivered(v)).sort((a,b)=> a.timestamp<b.timestamp ? -1 : 1);
+    const by = {}, keys = [];
+    pend.forEach(v=>{
+      const key = v.clientId || ('n:' + (v.clientName||''));
+      if(!by[key]){
+        const c = clientById(v.clientId) || {};
+        by[key] = { id:key, clientId:v.clientId, name: v.clientName || c.name || '', num: c.clientNumber || '',
+          where: [c.address, c.neighborhood, c.city].filter(Boolean).join(', '),
+          lat: c.lat!=null ? c.lat : null, lng: c.lng!=null ? c.lng : null, visits:[] };
+        keys.push(key);
+      }
+      by[key].visits.push(v);
+    });
+    const stops = keys.map(k=>by[k]);
+    const start = state.routeStart || null;
+    return computeLegs(orderByProximity(stops, start), start);
+  }
+  function deliveryRouteHtml(visits){
+    const stops = deliveryRouteStops(visits);
+    const head = `<div class="section-title" style="margin:6px 0 0;">Rota de entrega</div>`;
+    if(!stops.length){
+      state.routeText = '';
+      return head + `<div class="card"><p class="hint" style="margin:0;">Não há encomendas por entregar neste período.</p></div>`;
+    }
+    const gps = stops.filter(x=>x.lat!=null), noGps = stops.filter(x=>x.lat==null);
+    const itemsOf = x => {
+      const tot = {}, ord = [];
+      x.visits.forEach(v=>(v.orderItems||[]).forEach(o=>{ const unit = ORDER_UNIT_SHORT[normOrderUnit(o.unit)]; const k = o.product + '|' + unit; if(!(k in tot)){ tot[k] = 0; ord.push(k); } tot[k] += parseFloat(o.quantity) || 0; }));
+      return ord.map(k=>{ const [p,u] = k.split('|'); return `${p} — ${tot[k]} ${u}`; });
+    };
+    let totalM = 0; gps.forEach(x=>{ if(x.legMeters!=null) totalM += x.legMeters; });
+    const lines = ['Rota de entrega (' + stops.length + ' paragem(ns))', ''];
+    stops.forEach((x,i)=>{
+      lines.push((i+1) + '. ' + x.name + (x.num ? ' [Nº ' + x.num + ']' : '') + (x.lat==null ? ' (sem GPS)' : x.legMeters!=null ? ' (' + fmtKm(x.legMeters) + ' do anterior)' : ''));
+      if(x.where) lines.push('   ' + x.where);
+      itemsOf(x).forEach(t=>lines.push('   - ' + t));
+    });
+    state.routeText = lines.join('\n');
+    const first10 = gps.slice(0, 10);
+    const mapsHref = first10.length
+      ? 'https://www.google.com/maps/dir/?api=1' + (state.routeStart ? '&origin=' + state.routeStart.lat + ',' + state.routeStart.lng : '')
+        + '&destination=' + first10[first10.length-1].lat + ',' + first10[first10.length-1].lng
+        + (first10.length > 1 ? '&waypoints=' + first10.slice(0,-1).map(x=>x.lat + ',' + x.lng).join('%7C') : '') + '&travelmode=driving'
+      : '';
+    const row = (x, i)=>`
+      <div class="client-card" style="align-items:flex-start; gap:10px;">
+        <span class="chip ${x.lat==null ? 'status-warn' : 'status-neutral'}" style="flex:none; min-width:28px; justify-content:center;">${i+1}</span>
+        <div style="min-width:0; flex:1;">
+          <div class="client-name">${esc(x.name)}${x.num ? ` <span class="client-addr">Nº ${esc(x.num)}</span>` : ''}</div>
+          ${x.where ? `<div class="client-addr">${esc(x.where)}</div>` : ''}
+          <div class="visit-meta">${itemsOf(x).map(esc).join('; ')}</div>
+          <div class="visit-meta">${x.lat==null ? '<span class="chip status-warn">Sem GPS: fica no fim da rota</span>'
+            : `${x.legMeters!=null ? esc(fmtKm(x.legMeters)) + (i>0 || state.routeStart ? ' desde a paragem anterior' : '') + ' · ' : ''}<a href="${mapLink(x.lat,x.lng)}" target="_blank" rel="noopener">${icon('map')} ver no mapa</a>`}</div>
+        </div>
+      </div>`;
+    return head + `
+      <div class="card stack" style="gap:10px;">
+        <div class="hint" style="margin:0;">${stops.length} paragem(ns) com encomendas por entregar, ordenadas pelo local mais próximo${state.routeStart ? ' a partir da sua localização' : ', a começar pela encomenda mais antiga'}. ${noGps.length ? `${noGps.length} sem GPS no fim da lista.` : ''}${gps.length > 1 ? ` Distância total aproximada (em linha reta): <b>${esc(fmtKm(totalM))}</b>.` : ''}</div>
+        <div class="row-wrap" style="gap:8px;">
+          ${state.routeStart
+            ? `<button class="btn btn-ghost btn-sm" onclick="App.routeClearStart()">Sem ponto de partida</button><span class="chip status-good">Partida: a sua localização</span>`
+            : `<button class="btn btn-secondary btn-sm" ${state.routeBusy ? 'disabled' : ''} onclick="App.routeUseMyLocation()">${icon('map')} ${state.routeBusy ? 'A obter localização…' : 'Partir da minha localização'}</button>`}
+          ${mapsHref ? `<a class="btn btn-secondary btn-sm" style="text-decoration:none;" href="${mapsHref}" target="_blank" rel="noopener">Abrir no Google Maps</a>` : ''}
+          <button class="btn btn-ghost btn-sm" onclick="App.routeCopy()">Copiar rota</button>
+        </div>
+        ${gps.length > 10 ? `<div class="hint" style="margin:0;">O Google Maps aceita até 10 paragens: o link cobre as primeiras 10 com GPS.</div>` : ''}
+        <div class="stack" style="gap:8px;">${stops.map(row).join('')}</div>
+      </div>`;
   }
   function deliveryFieldsHtml(prefix, delivery){
     const delivered = !!(delivery && delivery.status==='entregue');
@@ -5141,6 +5276,14 @@ function(t){t.__bidiEngine__=t.prototype.__bidiEngine__=function(t){var r,n,i,a,
     (state.data.products||[]).forEach(p=>{ const k=(p.supplier||'').trim(); if(k && !seen[k.toLowerCase()]) seen[k.toLowerCase()]=k; });
     return Object.values(seen).sort((a,b)=>a.localeCompare(b));
   }
+  // o vendedor pode corrigir as suas visitas da semana corrente (segunda a domingo)
+  function vendorCanEdit(v){
+    const ss = state.session;
+    if(!ss || ss.role!=='vendor' || !v || v.vendorId!==ss.vendorId) return false;
+    const ws = weekOf(todayDateStr()), we = dateAdd(ws, 6);
+    const d = localDateStr(v.timestamp);
+    return d >= ws && d <= we;
+  }
   function visitCardHtml(v, showVendor, allowEdit, allowDelivery){
     const meta = STATUS_META[v.status] || { cls:'status-neutral' };
     const prodCount = (v.productChecks||[]).length;
@@ -5178,10 +5321,10 @@ function(t){t.__bidiEngine__=t.prototype.__bidiEngine__=function(t){var r,n,i,a,
             ${v.gps ? `<a href="${mapLink(v.gps.lat,v.gps.lng)}" target="_blank" rel="noopener" style="font-size:12px;">${icon('map')} ver no mapa</a>` : ''}
             ${allowEdit ? `<span class="row-wrap" style="margin-left:auto; gap:2px;">
               <button class="btn btn-ghost btn-sm" onclick="App.toggleEditVisit('${v.id}')">${editing ? 'Cancelar' : 'Editar'}</button>
-              <button class="btn btn-ghost btn-sm" style="color:var(--status-bad-fg);" onclick="App.mgrAskDeleteVisit('${v.id}')">${state.mgrDelVisitId===v.id ? 'Cancelar' : 'Apagar'}</button>
+              ${allowEdit===true ? `<button class="btn btn-ghost btn-sm" style="color:var(--status-bad-fg);" onclick="App.mgrAskDeleteVisit('${v.id}')">${state.mgrDelVisitId===v.id ? 'Cancelar' : 'Apagar'}</button>` : ''}
             </span>` : ''}
           </div>
-          ${allowEdit && state.mgrDelVisitId===v.id ? `
+          ${allowEdit===true && state.mgrDelVisitId===v.id ? `
             <div class="stack" style="gap:8px; border:1px solid var(--status-bad-fg); border-radius:var(--radius); padding:10px 12px; background:var(--status-bad-bg);">
               <div style="color:var(--status-bad-fg); font-size:13px;">Apagar a visita a <b>${esc(v.clientName)}</b> de ${esc(fmtDateTime(v.timestamp))}?${orderCount ? ' A encomenda registada nesta visita também será apagada.' : ''} Esta ação não pode ser desfeita.</div>
               <div class="row-wrap" style="gap:6px;">
@@ -5194,13 +5337,15 @@ function(t){t.__bidiEngine__=t.prototype.__bidiEngine__=function(t){var r,n,i,a,
     `;
   }
   function renderManagerVisitEditForm(v){
+    const isV = !!(state.session && state.session.role==='vendor');
+    const lockOrder = isV && isDelivered(v);
     return `
       <div class="card stack" style="gap:12px; margin-top:8px;">
         <div class="section-title">Editar visita — ${esc(v.clientName)}</div>
-        <div class="field">
+        ${isV ? `<div class="hint" style="margin:0;">Pode corrigir esta visita até ao fim da semana (domingo).</div>` : `<div class="field">
           <label for="mvEditDate">Data e hora</label>
           <input type="datetime-local" id="mvEditDate" value="${toLocalInputValue(v.timestamp)}" />
-        </div>
+        </div>`}
         <div class="stack" style="gap:7px;">
           <div class="section-title" style="margin:0;">Disponibilidade e preço na prateleira</div>
           <div id="mvEditProdutos" class="stack" style="gap:7px;">
@@ -5214,11 +5359,12 @@ function(t){t.__bidiEngine__=t.prototype.__bidiEngine__=function(t){var r,n,i,a,
         </div>
         <div class="stack" style="gap:7px;">
           <div class="section-title" style="margin:0;">Encomenda</div>
+          ${lockOrder ? `<div class="hint" style="margin:0;">Esta encomenda já foi entregue e não pode ser alterada. Se houver um erro, fale com o gestor.</div>${orderItemsLine(v)}` : `
           <div id="mvEditEncomenda" class="stack" style="gap:7px;" oninput="App.autoSaleStatus('mv')" onchange="App.autoSaleStatus('mv')">
             ${(v.orderItems||[]).map(oi=>orderRowHtml(oi)).join('')}
           </div>
           <button class="btn btn-ghost" style="align-self:flex-start;" onclick="App.addMvEditOrderRow()">${icon('plus')} Adicionar produto à encomenda</button>
-          ${deliveryFieldsHtml('mvEditDeliv', v.delivery)}
+          ${isV ? '' : deliveryFieldsHtml('mvEditDeliv', v.delivery)}`}
         </div>
         <div class="field">
           <label>Resultado da visita</label>
@@ -6764,6 +6910,7 @@ function(t){t.__bidiEngine__=t.prototype.__bidiEngine__=function(t){var r,n,i,a,
   function viewManagerOrders(){
     const { from, to } = mgrOrdersRange();
     const list = mgrOrdersVisits();
+    const allList = list;
     const { totals, order } = ordersTotalsOf(list);
     const nDel = list.filter(isDelivered).length;
     const t = todayDateStr(), monthStart = t.slice(0,8) + '01';
@@ -6795,6 +6942,7 @@ function(t){t.__bidiEngine__=t.prototype.__bidiEngine__=function(t){var r,n,i,a,
             ${(state.data.ordersEmail||'').trim() ? `<button class="btn btn-ghost btn-sm" onclick="App.mgrResetOrdersEmail()">Repor o padrão</button>` : ''}
           </div>` : ''}
         </div>
+        ${ordersMailCardHtml()}
         <div class="card stack" style="gap:10px;">
           <div class="row-wrap" style="gap:6px;">
             <button class="btn ${is(t,t)?'btn-primary':'btn-secondary'} btn-sm" onclick="App.mgrOrdersRange('today')">Hoje</button>
@@ -6809,11 +6957,8 @@ function(t){t.__bidiEngine__=t.prototype.__bidiEngine__=function(t){var r,n,i,a,
           <div class="field"><label for="mgrOrdersVendor">Vendedor</label>
             <select id="mgrOrdersVendor" onchange="App.mgrOrdersSet('vendor', this.value)"><option value="">Todos os vendedores</option>${vendors.map(x=>`<option value="${esc(x.id)}" ${state.mgrOrdersVendor===x.id?'selected':''}>${esc(x.name)}</option>`).join('')}</select></div>
         </div>
-        <div class="statgrid" style="grid-template-columns:repeat(3,minmax(0,1fr));">
-          <div class="stat-tile"><div class="stat-num mono">${list.length}</div><div class="stat-label">Encomendas</div></div>
-          <div class="stat-tile"><div class="stat-num mono">${list.length - nDel}</div><div class="stat-label">Pendentes</div></div>
-          <div class="stat-tile"><div class="stat-num mono">${nDel}</div><div class="stat-label">Entregues</div></div>
-        </div>
+        ${reportDeliveryHtml(allList)}
+        ${deliveryRouteHtml(allList)}
         ${list.length ? `
           <div class="card stack" style="gap:10px;">
             <div class="section-title">Total por produto</div>
@@ -8623,27 +8768,44 @@ function(t){t.__bidiEngine__=t.prototype.__bidiEngine__=function(t){var r,n,i,a,
     async mgrSaveVisitEdit(id){
       const v = state.data.visits.find(x=>x.id===id);
       if(!v) return;
+      const isV = !!(state.session && state.session.role==='vendor');
+      if(isV && !vendorCanEdit(v)){ showToast('Só pode editar visitas da semana corrente.'); return; }
+      const lockOrder = isV && isDelivered(v);
       const dateVal = document.getElementById('mvEditDate')?.value || '';
       const timestamp = fromLocalInputValue(dateVal) || v.timestamp;
       let status = state.mgrEditVisitStatus || v.status;
-      if(App.hasOrderIn('#mvEditEncomenda')) status = 'venda';
+      if(lockOrder) status = v.status;
+      else if(App.hasOrderIn('#mvEditEncomenda')) status = 'venda';
       const notes = document.getElementById('mvEditNotas')?.value.trim() || '';
       const pcRes = readProductChecks('#mvEditProdutos .product-row');
       if(pcRes.error){ showToast(pcRes.error.msg); pcRes.error.row.scrollIntoView({ block:'center', behavior:'smooth' }); return; }
       const productChecks = pcRes.items;
       const orderRows = Array.from(document.querySelectorAll('#mvEditEncomenda .order-row'));
-      const orderItems = orderRows.map(row=>({
+      const orderItems = lockOrder ? (v.orderItems||[]) : orderRows.map(row=>({
         product: row.querySelector('.nv-order-name').value.trim(),
         quantity: row.querySelector('.nv-order-qty').value.trim(),
         unit: row.querySelector('.nv-order-unit').value,
       })).filter(o=>o.product && o.quantity);
+      if(!lockOrder && orderItems.some(o=>!(parseFloat(o.quantity) > 0))){ showToast('As quantidades têm de ser maiores que zero.'); return; }
 
-      const dres = readDeliveryFields('mvEditDeliv', orderItems.length>0, timestamp);
-      if(dres.error){ showToast(dres.error); return; }
+      let delivery;
+      if(isV){
+        delivery = orderItems.length ? (v.delivery && (v.orderItems||[]).length ? v.delivery : { status:'pendente', deliveredAt:null }) : null;
+      }else{
+        const dres = readDeliveryFields('mvEditDeliv', orderItems.length>0, timestamp);
+        if(dres.error){ showToast(dres.error); return; }
+        delivery = dres.delivery;
+      }
       const comp = readCompetition('mvEdit');
       if(comp.error){ showToast(comp.error.msg); comp.error.row.scrollIntoView({ block:'center', behavior:'smooth' }); return; }
 
-      await updateVisit(id, { timestamp, status, notes, productChecks, orderItems, delivery: dres.delivery, competition: comp.competition, noCompetition: comp.noCompetition });
+      const patch = { timestamp, status, notes, productChecks, orderItems, delivery, competition: comp.competition, noCompetition: comp.noCompetition };
+      if(isV){
+        patch.editedByVendorAt = nowIso();
+        const norm = a => JSON.stringify((a||[]).map(o=>[o.product, String(parseFloat(o.quantity)), normOrderUnit(o.unit)]));
+        if(norm(orderItems) !== norm(v.orderItems)){ patch.orderEditedBy = state.session.vendorName; patch.orderEditedAt = nowIso(); }
+      }
+      await updateVisit(id, patch);
       state.mgrEditVisitId = null; state.mgrEditVisitStatus = null;
       showToast('Visita atualizada.');
       renderView();
@@ -9088,6 +9250,41 @@ function(t){t.__bidiEngine__=t.prototype.__bidiEngine__=function(t){var r,n,i,a,
     mgrChangeOrdersDate(value){
       state.mgrOrdersDate = value || todayDateStr();
       renderView();
+    },
+    async ordersMailNewBot(){
+      if(state.botBusy) return;
+      state.botBusy = true; renderView();
+      try{ state.botCreds = await secCreateBot(); showToast('Conta do robô criada. Guarde a password mostrada.'); }
+      catch(e){ console.error('bot', e); showToast(secErrMsg(e)); }
+      state.botBusy = false; renderView();
+    },
+    async ordersMailToggle(){
+      const m = state.data.ordersMail || {};
+      try{ await db.doc('settings/ordersMail').set({ enabled: m.enabled===false }, { merge:true }); showToast(m.enabled===false ? 'Envio automático ligado.' : 'Envio automático desligado.'); }
+      catch(e){ showToast(secErrMsg(e)); }
+    },
+    async ordersMailCopyCreds(){
+      const c = state.botCreds; if(!c) return;
+      const t = 'BOT_EMAIL=' + c.email + '\nBOT_PASSWORD=' + c.password;
+      let ok = false;
+      try{ await navigator.clipboard.writeText(t); ok = true; }catch(e){}
+      showToast(ok ? 'Copiado.' : 'Não foi possível copiar; selecione e copie.');
+    },
+    ordersMailHideCreds(){ state.botCreds = null; renderView(); },
+    routeUseMyLocation(){
+      if(!navigator.geolocation){ showToast('Este aparelho não permite obter a localização.'); return; }
+      state.routeBusy = true; renderView();
+      navigator.geolocation.getCurrentPosition(p=>{
+        state.routeStart = { lat:p.coords.latitude, lng:p.coords.longitude }; state.routeBusy = false; renderView();
+      }, ()=>{ state.routeBusy = false; showToast('Não foi possível obter a localização. Verifique a permissão de GPS.'); renderView(); }, { enableHighAccuracy:true, timeout:15000, maximumAge:60000 });
+    },
+    routeClearStart(){ state.routeStart = null; renderView(); },
+    async routeCopy(){
+      const t = state.routeText || ''; if(!t){ showToast('Sem rota para copiar.'); return; }
+      let ok = false;
+      try{ await navigator.clipboard.writeText(t); ok = true; }catch(e){}
+      if(!ok){ try{ const ta = document.createElement('textarea'); ta.value = t; document.body.appendChild(ta); ta.select(); ok = document.execCommand('copy'); ta.remove(); }catch(e){} }
+      showToast(ok ? 'Rota copiada.' : 'Não foi possível copiar.');
     },
     mgrOrdersRange(k){
       const t = todayDateStr();
