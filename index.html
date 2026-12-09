@@ -870,7 +870,7 @@ function(t){t.__bidiEngine__=t.prototype.__bidiEngine__=function(t){var r,n,i,a,
     mgrLoginError:null, mgrRecError:null, recKeyDraft:'', mgrRecoveryKeyShown:'', mgrRecEmailEdit:false, mgrRecEmailDraft:'', mgrPwEdit:false, mgrPwNew:'', mgrPwConfirm:'',
     mgrResetOpenId:null,
     mgrProdSupplier:'',
-    mcImport:null, mcSearch:'', mcCanal:'', mcTipo:'', mcFreq:'', mcEstado:'', mcBairro:'', mcCidade:'',
+    mcImport:null, mcSearch:'', mcAtivo:'', mcCanal:'', mcTipo:'', mcFreq:'', mcEstado:'', mcBairro:'', mcCidade:'',
     mgrCatOpen:false, mgrCatNew:'', mgrCatEditIdx:null, mgrCatDraft:'', mgrCatDelIdx:null,
     mgrReportExportOpen:false, mgrReportExporting:false,
     mgrCompCanal:'', mgrCompTipo:'', mgrCompCat:'', mgrCompListCat:'', mgrCompListName:'',
@@ -1079,8 +1079,12 @@ function(t){t.__bidiEngine__=t.prototype.__bidiEngine__=function(t){var r,n,i,a,
     if(c.email) bits.push(`<a href="mailto:${esc(c.email)}">${esc(c.email)}</a>`);
     return bits.join(' · ');
   }
+  // Estabelecimento inativo: sai das agendas e dos planos; volta quando o vendedor o marca como ativo numa nova visita
+  function clientIsActive(c){ return !(c && c.inactive === true); }
+  function activeClientId(id){ const c = clientById(id); return !c || c.inactive !== true; }
   function clientTagsHtml(c){
     const chips = [];
+    if(c.inactive === true) chips.push(`<span class="chip status-bad">Inativo</span>`);
     if(c.channel && CHANNEL_META[c.channel]) chips.push(`<span class="chip status-neutral">${esc(CHANNEL_META[c.channel].label)}</span>`);
     if(c.establishmentType) chips.push(`<span class="chip status-neutral">${esc(c.establishmentType)}</span>`);
     if(c.visitFrequency && FREQ_META[c.visitFrequency]) chips.push(`<span class="chip status-neutral">${esc(FREQ_META[c.visitFrequency])}</span>`);
@@ -2171,6 +2175,19 @@ function(t){t.__bidiEngine__=t.prototype.__bidiEngine__=function(t){var r,n,i,a,
     if(state.dbMode==='offline') saveOfflineStore();
   }
   // O vendedor pode corrigir só o GPS do cliente; fica registado quem alterou e quando
+  async function setClientActive(id, active){
+    const by = (state.session && state.session.role==='vendor') ? (state.session.vendorName || 'Vendedor') : 'Gestor';
+    const body = active
+      ? { inactive:false, reactivatedBy:by, reactivatedAt:nowIso() }
+      : { inactive:true, inactiveBy:by, inactiveAt:nowIso() };
+    if(state.dbMode==='live'){
+      try{ await db.collection('clients').doc(id).update(body); }catch(e){ return false; }
+    }
+    const c = clientById(id);
+    if(c) Object.assign(c, body);
+    if(state.dbMode==='offline') saveOfflineStore();
+    return true;
+  }
   async function updateClientGps(id, lat, lng){
     const by = (state.session && state.session.role==='vendor') ? (state.session.vendorName || 'Vendedor') : 'Gestor';
     const body = { lat, lng, gpsUpdatedBy: by, gpsUpdatedAt: nowIso() };
@@ -2225,7 +2242,7 @@ function(t){t.__bidiEngine__=t.prototype.__bidiEngine__=function(t){var r,n,i,a,
     }else{
       found = (state.data.agendas||[]).find(a=>a.id===docId) || null;
     }
-    state.agenda.clientIds = found ? (found.clientIds||[]) : [];
+    state.agenda.clientIds = found ? (found.clientIds||[]).filter(activeClientId) : [];
     state.agenda.startLat = found ? (found.startLat ?? null) : null;
     state.agenda.startLng = found ? (found.startLng ?? null) : null;
     state.agenda.updatedBy = found ? (found.updatedBy || null) : null;
@@ -2282,7 +2299,7 @@ function(t){t.__bidiEngine__=t.prototype.__bidiEngine__=function(t){var r,n,i,a,
       fetchAgendasForDate(date),
     ]);
     if(m.vendorId!==(vendorId||null) || m.date!==date) return; // pedido ultrapassado
-    m.clientIds = found ? (found.clientIds||[]) : [];
+    m.clientIds = found ? (found.clientIds||[]).filter(activeClientId) : [];
     m.startLat = found ? (found.startLat ?? null) : null;
     m.startLng = found ? (found.startLng ?? null) : null;
     m.updatedBy = found ? (found.updatedBy || null) : null;
@@ -2357,7 +2374,7 @@ function(t){t.__bidiEngine__=t.prototype.__bidiEngine__=function(t){var r,n,i,a,
     });
     return removed;
   }
-  function portfolioOf(vendorId){ return state.data.clients.filter(c=>c.vendorId===vendorId); }
+  function portfolioOf(vendorId){ return state.data.clients.filter(c=>c.vendorId===vendorId && c.inactive!==true); }
   function lastVisitDateOf(clientId){
     let best = '';
     state.data.visits.forEach(v=>{ if(v.clientId===clientId){ const d = localDateStr(v.timestamp); if(d>best) best = d; } });
@@ -3987,8 +4004,8 @@ function(t){t.__bidiEngine__=t.prototype.__bidiEngine__=function(t){var r,n,i,a,
   function vendorGoalStats(start, end){
     const vid = state.session.vendorId, today = todayDateStr();
     const ag = state.vendorGoals.list.filter(a=>a.date>=start && a.date<=end);
-    const meta = ag.reduce((n,a)=>n+(a.clientIds||[]).length, 0);
-    const metaToDate = ag.filter(a=>a.date<=today).reduce((n,a)=>n+(a.clientIds||[]).length, 0);
+    const meta = ag.reduce((n,a)=>n+(a.clientIds||[]).filter(activeClientId).length, 0);
+    const metaToDate = ag.filter(a=>a.date<=today).reduce((n,a)=>n+(a.clientIds||[]).filter(activeClientId).length, 0);
     const done = state.data.visits.filter(v=>{ if(v.vendorId!==vid) return false; const d = localDateStr(v.timestamp); return d>=start && d<=end; }).length;
     return { meta, metaToDate, done };
   }
@@ -4038,7 +4055,7 @@ function(t){t.__bidiEngine__=t.prototype.__bidiEngine__=function(t){var r,n,i,a,
     const weekCount = myVisits.filter(v=> daysSince(v.timestamp)<7).length;
     const myClientIds = new Set(myVisits.map(v=>v.clientId));
 
-    const stale = visibleClients()
+    const stale = visibleClients().filter(c=>c.inactive!==true)
       .map(c=>({ c, s: clientStats(c.id) }))
       .filter(x=> x.s.last===null || daysSince(x.s.last) >= 14)
       .sort((a,b)=>{
@@ -4495,6 +4512,26 @@ function(t){t.__bidiEngine__=t.prototype.__bidiEngine__=function(t){var r,n,i,a,
       ${!client ? `<div class="hint">Selecione um cliente primeiro.</div>` : ''}
     `;
   }
+  function nvActiveNow(){
+    const c = state.nv.clientId ? clientById(state.nv.clientId) : null;
+    if(!c) return true;
+    return state.nv.active == null ? clientIsActive(c) : !!state.nv.active;
+  }
+  function nvActiveBoxHtml(){
+    const c = state.nv.clientId ? clientById(state.nv.clientId) : null;
+    if(!c) return '';
+    const act = nvActiveNow(), was = clientIsActive(c);
+    return `
+      <div class="field" style="margin:0;">
+        <label>Estabelecimento ativo?</label>
+        <div class="row-wrap" style="gap:8px;">
+          <button type="button" class="btn btn-sm ${act ? 'btn-primary' : 'btn-secondary'}" onclick="App.setNvActive(true)">Ativo</button>
+          <button type="button" class="btn btn-sm ${!act ? 'btn-primary' : 'btn-secondary'}" onclick="App.setNvActive(false)">Inativo</button>
+        </div>
+        ${!act ? `<div class="hint" style="margin-top:4px;">Ao guardar a visita, este cliente deixa de aparecer nas agendas e nos planos. Para o reativar, faça uma nova visita e marque "Ativo".</div>`
+          : (!was ? `<div class="hint" style="margin-top:4px;">Este estabelecimento estava inativo. Ao guardar, volta a ficar disponível para agendar visitas.</div>` : '')}
+      </div>`;
+  }
   function viewNewVisit(){
     const clients = [...visibleClients(state.nv.clientId)].sort((a,b)=>a.name.localeCompare(b.name));
     return `
@@ -4507,9 +4544,10 @@ function(t){t.__bidiEngine__=t.prototype.__bidiEngine__=function(t){var r,n,i,a,
             <label for="nvClienteSelect">Selecione o cliente</label>
             <select id="nvClienteSelect" onchange="App.selectNvClient(this.value)">
               <option value="">— escolher —</option>
-              ${clients.map(c=>`<option value="${c.id}" ${state.nv.clientId===c.id?'selected':''}>${esc(c.name)}</option>`).join('')}
+              ${clients.map(c=>`<option value="${c.id}" ${state.nv.clientId===c.id?'selected':''}>${esc(c.name)}${c.inactive===true?' (inativo)':''}</option>`).join('')}
             </select>
           </div>
+          <div id="nvActiveBox">${nvActiveBoxHtml()}</div>
           <button class="btn btn-ghost" style="align-self:flex-start;" onclick="App.toggleNewClientInVisit()">${icon('plus')} ${state.nv.newClientOpen ? 'Cancelar novo cliente' : 'Cliente novo? Adicionar agora'}</button>
           ${state.nv.newClientOpen ? renderNewClientForm('nv') : ''}
         </div>
@@ -5046,7 +5084,7 @@ function(t){t.__bidiEngine__=t.prototype.__bidiEngine__=function(t){var r,n,i,a,
     return [cName && 'Cidade: ' + cName, hName && 'Bairro: ' + hName].filter(Boolean).join(' | ');
   }
   function agendaAreaCount(a){
-    const ids = a.clientIds || [];
+    const ids = (a.clientIds || []).filter(activeClientId);
     return areaActive() ? ids.filter(id=>clientInArea(clientById(id))).length : ids.length;
   }
   function currentReportVisits(){
@@ -5298,6 +5336,7 @@ function(t){t.__bidiEngine__=t.prototype.__bidiEngine__=function(t){var r,n,i,a,
             ${statusChip(v.status)}
           </div>
           <div class="visit-meta">${fmtDateTime(v.timestamp)}${showVendor ? ' · ' + esc(vendorNameOf(v)) : ''}</div>
+          ${v.clientActive===false ? `<div class="visit-footer"><span class="chip status-bad">Estabelecimento marcado como inativo</span></div>` : ''}
           ${v.notes ? `<div class="visit-notes">${esc(v.notes)}</div>` : ''}
           ${orderItemsLine(v)}
           ${competitionLine(v)}
@@ -5432,6 +5471,7 @@ function(t){t.__bidiEngine__=t.prototype.__bidiEngine__=function(t){var r,n,i,a,
     const chosenSet = new Set(state.agenda.clientIds);
     const mineAll = visibleClients();
     const list = mineAll
+      .filter(c=>c.inactive!==true)
       .filter(c=>!chosenSet.has(c.id))
       .filter(c => !q || [c.name, c.address, c.neighborhood, c.city].some(v=>(v||'').toLowerCase().includes(q)))
       .sort((a,b)=>a.name.localeCompare(b.name));
@@ -5453,7 +5493,7 @@ function(t){t.__bidiEngine__=t.prototype.__bidiEngine__=function(t){var r,n,i,a,
   }
   function viewAgenda(){
     const date = state.agenda.date || todayDateStr();
-    const orderedClients = state.agenda.clientIds.map(id=>clientById(id)).filter(Boolean);
+    const orderedClients = state.agenda.clientIds.map(id=>clientById(id)).filter(c=>c && c.inactive!==true);
     const start = state.agenda.startLat!=null ? { lat:state.agenda.startLat, lng:state.agenda.startLng } : null;
     const legs = computeLegs(orderedClients, start);
     const totalMeters = legs.reduce((sum,c)=> sum + (c.legMeters||0), 0);
@@ -5528,6 +5568,7 @@ function(t){t.__bidiEngine__=t.prototype.__bidiEngine__=function(t){var r,n,i,a,
     const q = (filterText||'').trim().toLowerCase();
     const chosen = new Set(state.mgrAgenda.clientIds);
     const list = state.data.clients
+      .filter(c=>c.inactive!==true)
       .filter(c=>!chosen.has(c.id))
       .filter(c => !q || [c.name, c.address, c.neighborhood, c.city].some(v=>(v||'').toLowerCase().includes(q)))
       .sort((a,b)=>a.name.localeCompare(b.name));
@@ -5552,7 +5593,7 @@ function(t){t.__bidiEngine__=t.prototype.__bidiEngine__=function(t){var r,n,i,a,
     const m = state.mgrAgenda;
     const date = m.date || todayDateStr();
     const vendors = state.data.vendors.filter(v=>v.active!==false);
-    const ordered = m.clientIds.map(id=>clientById(id)).filter(Boolean);
+    const ordered = m.clientIds.map(id=>clientById(id)).filter(c=>c && c.inactive!==true);
     const start = m.startLat!=null ? { lat:m.startLat, lng:m.startLng } : null;
     const legs = computeLegs(ordered, start);
     const totalMeters = legs.reduce((sum,c)=> sum + (c.legMeters||0), 0);
@@ -5561,7 +5602,7 @@ function(t){t.__bidiEngine__=t.prototype.__bidiEngine__=function(t){var r,n,i,a,
 
     const overviewRows = vendors.map(v=>{
       const a = m.overview.find(x=>x.vendorId===v.id);
-      const n = a ? (a.clientIds||[]).length : 0;
+      const n = a ? (a.clientIds||[]).filter(activeClientId).length : 0;
       const sel = v.id===m.vendorId;
       return `
         <button class="client-card" style="width:100%; text-align:left; cursor:pointer; font:inherit; color:inherit; ${sel?'border-color:var(--accent); background:var(--accent-soft);':''}" onclick="App.mgrPickAgendaVendor('${v.id}')">
@@ -6160,7 +6201,7 @@ function(t){t.__bidiEngine__=t.prototype.__bidiEngine__=function(t){var r,n,i,a,
   ];
   function normKey(s){ return String(s==null?'':s).normalize('NFD').replace(/[̀-ͯ]/g,'').toLowerCase().replace(/[^a-z0-9]+/g,' ').trim(); }
   function mcActiveFilters(){
-    return ['mcVendor','mcCanal','mcTipo','mcFreq','mcEstado','mcBairro','mcCidade'].filter(k=>state[k]).length;
+    return ['mcVendor','mcAtivo','mcCanal','mcTipo','mcFreq','mcEstado','mcBairro','mcCidade'].filter(k=>state[k]).length;
   }
   function clientsFilteredForView(){
     const input = document.getElementById('mcBusca');
@@ -6169,6 +6210,7 @@ function(t){t.__bidiEngine__=t.prototype.__bidiEngine__=function(t){var r,n,i,a,
     const nk = x => normKey(x);
     return state.data.clients
       .filter(c => !state.mcVendor || (state.mcVendor==='__none' ? !c.vendorId : c.vendorId===state.mcVendor))
+      .filter(c => !state.mcAtivo || (state.mcAtivo==='inativo' ? c.inactive===true : c.inactive!==true))
       .filter(c => !state.mcCanal || (state.mcCanal==='__none' ? !(c.channel && CHANNEL_META[c.channel]) : c.channel===state.mcCanal))
       .filter(c => !state.mcTipo || (state.mcTipo==='__none' ? !c.establishmentType : nk(c.establishmentType)===nk(state.mcTipo)))
       .filter(c => !state.mcFreq || (state.mcFreq==='__none' ? !(c.visitFrequency && FREQ_META[c.visitFrequency]) : c.visitFrequency===state.mcFreq))
@@ -6199,6 +6241,7 @@ function(t){t.__bidiEngine__=t.prototype.__bidiEngine__=function(t){var r,n,i,a,
     const tipos = [['','Todos'], ...[...tipoSet.values()].sort((a,b)=>a.localeCompare(b)).map(t=>[t,t]), ['__none','Não definido']];
     const freqs = [['','Todas'], ...Object.entries(FREQ_META), ['__none','Sem frequência']];
     const estados = [['','Todos'], ['visitado','Já visitados'], ['nunca','Nunca visitados']];
+    const ativos = [['','Todos'], ['ativo','Ativos'], ['inativo','Inativos']];
     const bairros = [['','Todos'], ...mcDistinct('neighborhood').map(x=>[x,x]), ['__none','Sem bairro']];
     const cidades = [['','Todas'], ...mcDistinct('city').map(x=>[x,x]), ['__none','Sem cidade']];
     return `
@@ -6212,6 +6255,7 @@ function(t){t.__bidiEngine__=t.prototype.__bidiEngine__=function(t){var r,n,i,a,
           ${sel('mcTipoFilter','Tipo de estabelecimento',state.mcTipo,tipos,'mcTipo')}
           ${sel('mcFreqFilter','Frequência de visitas',state.mcFreq,freqs,'mcFreq')}
           ${sel('mcEstadoFilter','Estado',state.mcEstado,estados,'mcEstado')}
+          ${sel('mcAtivoFilter','Situação',state.mcAtivo,ativos,'mcAtivo')}
           ${sel('mcBairroFilter','Bairro',state.mcBairro,bairros,'mcBairro')}
           ${sel('mcCidadeFilter','Cidade',state.mcCidade,cidades,'mcCidade')}
         </div>
@@ -6534,7 +6578,10 @@ function(t){t.__bidiEngine__=t.prototype.__bidiEngine__=function(t){var r,n,i,a,
               <div class="client-addr">${c.vendorId && vendorById(c.vendorId) ? 'Carteira: ' + esc(vendorById(c.vendorId).name) : '<span class="chip status-warn" style="font-size:11px;">sem vendedor</span>'}</div>
               ${clientTagsHtml(c)}
             </div>
-            <button class="btn btn-ghost btn-sm" onclick="App.toggleEditClient('${c.id}')">${editing ? 'Cancelar' : 'Editar'}</button>
+            <div class="stack" style="gap:6px; align-items:stretch;">
+              <button class="btn btn-ghost btn-sm" onclick="App.toggleEditClient('${c.id}')">${editing ? 'Cancelar' : 'Editar'}</button>
+              <button class="btn btn-ghost btn-sm" onclick="App.mgrToggleClientActive('${c.id}')">${c.inactive===true ? 'Reativar' : 'Marcar inativo'}</button>
+            </div>
           </div>
           ${editing ? `<div style="margin-top:8px;">${renderNewClientForm('mgrEditClient', c)}</div>` : ''}
         </div>
@@ -8496,7 +8543,8 @@ function(t){t.__bidiEngine__=t.prototype.__bidiEngine__=function(t){var r,n,i,a,
       state.nv = { clientId, gps:null, gpsStatus:null, gpsErr:null, status:null, newClientOpen:false, newClientGps:null, newClientGpsStatus:null };
       goto('newVisit');
     },
-    selectNvClient(id){ state.nv.clientId = id || null; state.nv.gps=null; state.nv.gpsErr=null; renderView(); },
+    selectNvClient(id){ state.nv.clientId = id || null; state.nv.active = null; state.nv.gps=null; state.nv.gpsErr=null; renderView(); },
+    setNvActive(v){ state.nv.active = !!v; const el = document.getElementById('nvActiveBox'); if(el) el.innerHTML = nvActiveBoxHtml(); },
 
     toggleNewClientInVisit(){ state.nv.newClientOpen = !state.nv.newClientOpen; renderView(); },
     toggleNewClientStandalone(){ state.ncStandalone.open = !state.ncStandalone.open; renderView(); },
@@ -8616,8 +8664,15 @@ function(t){t.__bidiEngine__=t.prototype.__bidiEngine__=function(t){var r,n,i,a,
          && !(ESTABLISHMENT_TYPES[state.mcCanal]||[]).some(t=>normKey(t)===normKey(state.mcTipo))) state.mcTipo = '';
       renderView();
     },
+    async mgrToggleClientActive(id){
+      const c = clientById(id); if(!c) return;
+      const wasInactive = c.inactive===true;
+      const ok = await setClientActive(id, wasInactive);
+      showToast(ok ? (wasInactive ? 'Cliente reativado.' : 'Cliente marcado como inativo: sai das agendas e dos planos.') : 'Não foi possível alterar o estado do cliente.');
+      renderView();
+    },
     mcClearFilters(){
-      state.mcVendor = state.mcCanal = state.mcTipo = state.mcFreq = state.mcEstado = state.mcBairro = state.mcCidade = '';
+      state.mcVendor = state.mcAtivo = state.mcCanal = state.mcTipo = state.mcFreq = state.mcEstado = state.mcBairro = state.mcCidade = '';
       state.mcSearch = ''; renderView();
     },
     filterManagerClients(){ const i = document.getElementById('mcBusca'); state.mcSearch = i ? i.value : ''; applyManagerClientFilter(); },
@@ -8898,7 +8953,14 @@ function(t){t.__bidiEngine__=t.prototype.__bidiEngine__=function(t){var r,n,i,a,
       let distanceMeters = null;
       if(gps && client.lat!=null) distanceMeters = haversineMeters(gps.lat, gps.lng, client.lat, client.lng);
 
+      const activeNow = nvActiveNow();
+      if(activeNow !== clientIsActive(client)){
+        const okAct = await setClientActive(client.id, activeNow);
+        if(!okAct){ showToast('Não foi possível alterar o estado do estabelecimento. Tente novamente.'); return; }
+      }
+
       await addVisit({
+        clientActive: activeNow,
         clientId: client.id,
         clientName: client.name,
         vendorId: state.session.vendorId,
