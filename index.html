@@ -4919,8 +4919,18 @@ function(t){t.__bidiEngine__=t.prototype.__bidiEngine__=function(t){var r,n,i,a,
   function parsePriceNum(x){
     let t = String(x==null?'':x).replace(/\s/g,'').replace(/[^\d.,-]/g,'');
     if(!t) return null;
-    if(t.includes(',') && t.includes('.')) t = t.replace(/\./g,'').replace(',','.');
-    else t = t.replace(',','.');
+    const nd = (t.match(/\./g)||[]).length, nc = (t.match(/,/g)||[]).length;
+    if(nd && nc){
+      // o último separador é o decimal; o outro é separador de milhares (1.234.567,50 ou 1,234,567.50)
+      const dec = t.lastIndexOf('.') > t.lastIndexOf(',') ? '.' : ',', oth = dec==='.' ? ',' : '.';
+      t = t.split(oth).join('').replace(dec,'.');
+    }else if(nd>1 || nc>1){
+      t = t.replace(/[.,]/g,'');                      // 1.234.567 ou 1,234,567
+    }else if(nd+nc===1){
+      const sep = nd ? '.' : ',', parts = t.split(sep);
+      if(/^-?[1-9]\d{0,2}$/.test(parts[0]) && /^\d{3}$/.test(parts[1])) t = parts.join('');   // 1.300 = 1300 (milhares)
+      else t = t.replace(',','.');
+    }
     const n = parseFloat(t);
     return isFinite(n) ? n : null;
   }
