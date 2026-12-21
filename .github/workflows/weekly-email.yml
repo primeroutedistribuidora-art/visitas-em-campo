@@ -1,0 +1,37 @@
+name: Enviar resumo semanal dos vendedores
+
+on:
+  schedule:
+    # segunda-feira 05:00 UTC = 07:00 em Maputo (UTC+2)
+    - cron: '0 5 * * 1'
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: 'Só mostrar o email no registo, sem enviar (1 = sim)'
+        required: false
+        default: '0'
+      force:
+        description: 'Enviar mesmo que a semana já tenha sido enviada (1 = sim)'
+        required: false
+        default: '0'
+      week_start:
+        description: 'Segunda-feira da semana (AAAA-MM-DD); vazio = semana anterior'
+        required: false
+        default: ''
+
+jobs:
+  send:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Enviar resumo semanal
+        env:
+          BOT_EMAIL: ${{ secrets.BOT_EMAIL }}
+          BOT_PASSWORD: ${{ secrets.BOT_PASSWORD }}
+          GMAIL_USER: ${{ secrets.GMAIL_USER }}
+          GMAIL_APP_PASSWORD: ${{ secrets.GMAIL_APP_PASSWORD }}
+          DRY_RUN: ${{ github.event.inputs.dry_run }}
+          FORCE: ${{ github.event.inputs.force }}
+          WEEK_START: ${{ github.event.inputs.week_start }}
+        run: python3 scripts/send_weekly.py
