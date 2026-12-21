@@ -1607,13 +1607,19 @@ function(t){t.__bidiEngine__=t.prototype.__bidiEngine__=function(t){var r,n,i,a,
       <div class="card stack" style="gap:10px;">
         <div class="section-title" style="margin:0;">Envio automático por email</div>
         <p class="hint" style="margin:0;">Todos os dias às ${hhmm} é enviado para ${esc(ordersEmail().split(',').join(', '))} o resumo das encomendas novas desde o último envio. Se não houver novas, não é enviado nada.</p>
+        <p class="hint" style="margin:0;">Todas as segundas-feiras às 07:00 (hora de Maputo) é enviado para os mesmos emails o <b>resumo semanal dos vendedores</b> (visitas, vendas, encomendas, agenda cumprida e pontos de atenção da semana anterior).</p>
         ${m && m.botUid ? `
           <div class="row-wrap" style="gap:8px; align-items:center;">
             <span class="chip ${m.enabled===false ? 'status-warn' : 'status-good'}">${m.enabled===false ? 'Desligado' : 'Ligado'}</span>
             <span class="visit-meta">Último envio: ${lastTxt}</span>
           </div>
+          <div class="row-wrap" style="gap:8px; align-items:center;">
+            <span class="chip ${m.weeklyEnabled===false ? 'status-warn' : 'status-good'}">Resumo semanal: ${m.weeklyEnabled===false ? 'desligado' : 'ligado'}</span>
+            <span class="visit-meta">Último: ${m.weeklySentAt ? esc(fmtDateTime(m.weeklySentAt)) + (m.weeklyFor ? ' (semana de ' + esc(fmtDateOnly(m.weeklyFor).slice(0,5)) + ')' : '') : 'ainda nenhum'}</span>
+          </div>
           <div class="row-wrap" style="gap:8px;">
             <button class="btn btn-secondary btn-sm" onclick="App.ordersMailToggle()">${m.enabled===false ? 'Ligar envio automático' : 'Desligar envio automático'}</button>
+            <button class="btn btn-secondary btn-sm" onclick="App.ordersWeeklyToggle()">${m.weeklyEnabled===false ? 'Ligar resumo semanal' : 'Desligar resumo semanal'}</button>
             <button class="btn btn-ghost btn-sm" onclick="App.ordersMailNewBot()">Gerar nova password do robô</button>
           </div>` : `
           <div class="row-wrap" style="gap:8px;"><button class="btn btn-primary btn-sm" ${state.botBusy ? 'disabled' : ''} onclick="App.ordersMailNewBot()">${state.botBusy ? 'A criar…' : 'Ativar envio automático'}</button></div>
@@ -9662,6 +9668,11 @@ function(t){t.__bidiEngine__=t.prototype.__bidiEngine__=function(t){var r,n,i,a,
     async ordersMailToggle(){
       const m = state.data.ordersMail || {};
       try{ await db.doc('settings/ordersMail').set({ enabled: m.enabled===false }, { merge:true }); showToast(m.enabled===false ? 'Envio automático ligado.' : 'Envio automático desligado.'); }
+      catch(e){ showToast(secErrMsg(e)); }
+    },
+    async ordersWeeklyToggle(){
+      const m = state.data.ordersMail || {};
+      try{ await db.doc('settings/ordersMail').set({ weeklyEnabled: m.weeklyEnabled===false }, { merge:true }); showToast(m.weeklyEnabled===false ? 'Resumo semanal ligado.' : 'Resumo semanal desligado.'); }
       catch(e){ showToast(secErrMsg(e)); }
     },
     async ordersMailCopyCreds(){
