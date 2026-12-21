@@ -3120,11 +3120,17 @@ function(t){t.__bidiEngine__=t.prototype.__bidiEngine__=function(t){var r,n,i,a,
     const period = state.supPeriod || 'all', canal = state.supCanal || '', tipo = state.supTipo || '';
     const periodVisits = reportFilterVisits(period, state.supStart, state.supEnd).filter(v=>visitMatchCT(v, canal, tipo));
     const mine = periodVisits.filter(v=> (v.productChecks||[]).some(x=>names.has(x.product)) || (v.orderItems||[]).some(x=>names.has(x.product)));
-    const clients = new Set(mine.map(v=>v.clientId));
+    // Encomendas sem visita: contam nas encomendas/quantidades/clientes/vendedores, mas não como visitas nem na prateleira/concorrência
+    const rng = reportDateRange(period, state.supStart, state.supEnd);
+    const ooMine = (state.data.orderOnly||[]).filter(v=>{
+      const dd = localDateStr(v.timestamp);
+      return (!rng.start || dd >= rng.start) && (!rng.end || dd <= rng.end);
+    }).filter(v=>visitMatchCT(v, canal, tipo)).filter(v=>(v.orderItems||[]).some(x=>names.has(x.product)));
+    const clients = new Set(mine.concat(ooMine).map(v=>v.clientId));
     const qty = {}, qtyOrder = [], totals = { caixas:0, unidades:0, volume:0, embalagem:0 };
     const byClient = {}, byVendor = {};
     let orderVisits = 0;
-    mine.forEach(v=>{
+    mine.concat(ooMine).forEach(v=>{
       const items = (v.orderItems||[]).filter(o=>names.has(o.product));
       if(!items.length) return;
       orderVisits++;
@@ -3164,7 +3170,7 @@ function(t){t.__bidiEngine__=t.prototype.__bidiEngine__=function(t){var r,n,i,a,
     const comp = competitionAggregate(periodVisits, '', '', cats);
     const nd = numericDistribution(periodVisits, '', '', prods.map(p=>p.name));
     return { nd,
-      sup, prods, cats, visits: mine.length, clients: clients.size, orderVisits, totals, orders, shelf, shelfN, shelfAvail,
+      sup, prods, cats, visits: mine.length, clients: clients.size, orderVisits, orderOnlyN: ooMine.length, totals, orders, shelf, shelfN, shelfAvail,
       byClient: Object.values(byClient).sort((a,b)=>b.count-a.count || a.name.localeCompare(b.name)),
       byVendor: Object.values(byVendor).sort((a,b)=>b.count-a.count || a.name.localeCompare(b.name)),
       byChannel, byType, comp, periodLabel: supPeriodLabel(), canal, tipo
@@ -3251,7 +3257,8 @@ function(t){t.__bidiEngine__=t.prototype.__bidiEngine__=function(t){var r,n,i,a,
           <div class="stat-tile"><div class="stat-num mono">${fmtReportCount(d.totals.unidades)}</div><div class="stat-label">Unidades encomendadas</div></div>
           ${d.totals.volume ? `<div class="stat-tile"><div class="stat-num mono">${fmtReportCount(d.totals.volume)}</div><div class="stat-label">Volumes encomendados</div></div>` : ''}
           ${d.totals.embalagem ? `<div class="stat-tile"><div class="stat-num mono">${fmtReportCount(d.totals.embalagem)}</div><div class="stat-label">Embalagens encomendadas</div></div>` : ''}
-          <div class="stat-tile"><div class="stat-num mono">${d.orderVisits}</div><div class="stat-label">Encomendas (visitas)</div></div>
+          <div class="stat-tile"><div class="stat-num mono">${d.orderVisits}</div><div class="stat-label">Encomendas</div></div>
+          ${d.orderOnlyN ? `<div class="stat-tile"><div class="stat-num mono">${d.orderOnlyN}</div><div class="stat-label">Encomendas sem visita (incluídas)</div></div>` : ''}
           <div class="stat-tile"><div class="stat-num mono">${d.shelfN ? Math.round(d.shelfAvail/d.shelfN*100) + '%' : '—'}</div><div class="stat-label">Presença na prateleira</div></div>
         </div>
         ${reportBarListHtml('Produtos encomendados', d.orders.map(o=>({ name:`${o.product} (${o.unit})`, count:o.qty })), 'Ainda sem encomendas neste período.')}
@@ -3279,7 +3286,7 @@ function(t){t.__bidiEngine__=t.prototype.__bidiEngine__=function(t){var r,n,i,a,
       [{ v:'Visitas com os seus produtos', s:'bold' }, I(d.visits)], [{ v:'Clientes', s:'bold' }, I(d.clients)],
       [{ v:'Caixas encomendadas', s:'bold' }, I(d.totals.caixas)], [{ v:'Unidades encomendadas', s:'bold' }, I(d.totals.unidades)],
       ...(d.totals.volume ? [[{ v:'Volumes encomendados', s:'bold' }, I(d.totals.volume)]] : []), ...(d.totals.embalagem ? [[{ v:'Embalagens encomendadas', s:'bold' }, I(d.totals.embalagem)]] : []),
-      [{ v:'Encomendas (visitas)', s:'bold' }, I(d.orderVisits)],
+      [{ v:'Encomendas', s:'bold' }, I(d.orderVisits)], [{ v:'Encomendas sem visita (incluídas)', s:'bold' }, I(d.orderOnlyN)],
       [{ v:'Presença na prateleira', s:'bold' }, d.shelfN ? { v:d.shelfAvail/d.shelfN, s:'pct' } : '—'],
     ]});
     sheets.push({ name:'Encomendas por produto', freeze:1, widths:[34,12,12], rows:[ H(['Produto','Unidade','Quantidade']), ...d.orders.map(o=>[o.product, o.unit, I(o.qty)]) ]});
