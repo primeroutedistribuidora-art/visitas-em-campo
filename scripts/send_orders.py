@@ -154,11 +154,12 @@ def build_email(new, upd, clients, when):
         for v in vs:
             c = clients.get(v.get('clientId')) or {}
             num_tag = f" [Nº {c['clientNumber']}]" if c.get('clientNumber') else ''
-            lines.append(f"• {v.get('clientName', '')}{num_tag} ({v.get('vendorName', '')}, {fmt_dt(v.get('timestamp', ''))})")
+            sv = ' [sem visita]' if v.get('orderOnly') else ''
+            lines.append(f"• {v.get('clientName', '')}{num_tag}{sv} ({v.get('vendorName', '')}, {fmt_dt(v.get('timestamp', ''))})")
             for o in v.get('orderItems') or []:
                 lines.append(f"   - {o.get('product', '')}: {o.get('quantity', '')} {o.get('unit', 'caixas')}")
         lines.append('')
-    block('Detalhe por visita (novas):', sorted(new, key=lambda v: v.get('timestamp', '')))
+    block('Detalhe por cliente (novas):', sorted(new, key=lambda v: v.get('timestamp', '')))
     block('Encomendas atualizadas desde o último envio:', sorted(upd, key=lambda v: v.get('timestamp', '')))
     lines.append('Enviado automaticamente pela app Visitas em Campo.')
     subject = f'Encomendas {when.strftime("%d/%m/%Y %H:%M")} — {len(new)} nova(s)' + (f', {len(upd)} atualizada(s)' if upd else '')
