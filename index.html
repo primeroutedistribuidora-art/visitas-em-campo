@@ -6892,6 +6892,52 @@ function(t){t.__bidiEngine__=t.prototype.__bidiEngine__=function(t){var r,n,i,a,
   function debtItemsHtml(d){
     return `<div class="stack" style="gap:3px; margin-top:6px;">${(d.items||[]).map(i=>`<div class="hint" style="margin:0;">${esc(fmtDM(i.d))} · ${esc(i.brand||'')} · ${esc(fmtMT(i.debt))}${i.paid ? ' (pago ' + esc(fmtMT(i.paid)) + ' de ' + esc(fmtMT(i.total)) + ')' : ''}${i.due ? ' · vence ' + esc(fmtDM(i.due)) : ''}</div>`).join('')}${d.credits ? `<div class="hint" style="margin:0;">Créditos/devoluções abatidos: ${esc(fmtMT(d.credits))}</div>` : ''}</div>`;
   }
+  /* ----- sugestões de associação (nomes parecidos: "Casa Bharat" ~ "Casa Bharat - Sede") ----- */
+  const DEBT_NOISE = new Set(['bottle','store','bs','loja','de','da','do','dos','das','e','the','lda','sa','comercial','trading']);
+  function debtTokens(name){
+    const all = normKey(name).split(' ').filter(Boolean);
+    const core = all.filter(t=>!DEBT_NOISE.has(t));
+    return new Set(core.length ? core : all);
+  }
+  function debtCandidates(name){
+    const A = debtTokens(name); if(!A.size) return [];
+    const out = [];
+    state.data.clients.forEach(c=>{
+      const B = debtTokens(c.name); if(!B.size) return;
+      let inter = 0; A.forEach(t=>{ if(B.has(t)) inter++; });
+      if(!inter) return;
+      const union = A.size + B.size - inter;
+      const subset = inter === A.size || inter === B.size;
+      const score = inter/union + (subset ? 0.5 : 0);
+      if(score >= 0.5) out.push({ id:c.id, name:c.name, score, subset });
+    });
+    return out.sort((a,b)=>b.score-a.score || a.name.localeCompare(b.name));
+  }
+  async function linkDebtDoc(docId, clientId){
+    const c = clientById(clientId); const d = (state.data.debts||[]).find(x=>x.id===docId);
+    if(!c || !d) return false;
+    const ven = (c.vendorId && vendorById(c.vendorId)) || (d.vendorId && vendorById(d.vendorId)) || null;
+    const nd = { ...d }; delete nd.id; nd.clientId = c.id; nd.clientName = c.name; nd.vendorId = ven ? ven.id : null; nd.vendorName = ven ? ven.name : d.vendorName;
+    const existing = (state.data.debts||[]).find(x=>x.id===c.id);
+    if(existing && existing.id !== docId){   // o cliente já tem dívida (outro nome do Excel): soma
+      nd.debt = (existing.debt||0) + (d.debt||0); nd.credits = (existing.credits||0) + (d.credits||0);
+      nd.items = (existing.items||[]).concat(d.items||[]).slice(-40); nd.openCount = (existing.openCount||0) + (d.openCount||0);
+      nd.oldestSale = [existing.oldestSale, d.oldestSale].filter(Boolean).sort()[0] || ''; nd.firstDue = [existing.firstDue, d.firstDue].filter(Boolean).sort()[0] || '';
+    }
+    await db.doc('debts/'+c.id).set(nd);
+    if(docId !== c.id) await db.doc('debts/'+docId).delete();
+    const map = { ...(state.data.debtsMap||{}) }; if(d.key) map[d.key] = c.id; state.data.debtsMap = map;
+    await db.doc('settings/debtsMap').set({ map, updatedAt: nowIso() });
+    return true;
+  }
+  function debtAutoPairs(){
+    const out = [];
+    (state.data.debts||[]).filter(d=>!d.clientId).forEach(d=>{
+      const cand = debtCandidates(d.xlName || d.clientName).filter(x=>x.subset);
+      if(cand.length===1) out.push({ docId:d.id, clientId:cand[0].id, from:d.xlName || d.clientName, to:cand[0].name, debt:d.debt });
+    });
+    return out;
+  }
   function debtCardHtml(d, showVendor, linkable){
     const late = debtDaysLate(d), open = state.debtOpen === d.id;
     return `<div class="client-card" style="align-items:flex-start; flex-wrap:wrap;">
@@ -6900,7 +6946,13 @@ function(t){t.__bidiEngine__=t.prototype.__bidiEngine__=function(t){var r,n,i,a,
         <div class="client-addr">${d.openCount} fatura(s) em aberto${d.oldestSale ? ' · desde ' + esc(fmtDM(d.oldestSale)) : ''}${showVendor && d.vendorName ? ' · ' + esc(d.vendorName) : ''}</div>
         <div class="visit-footer" style="margin-top:5px;"><span class="chip status-bad">${esc(fmtMT(d.debt))}</span>${late!=null && late>0 ? `<span class="chip status-warn">${late} dias de atraso</span>` : ''}${!d.clientId ? `<span class="chip status-neutral">Sem cliente associado</span>` : ''}</div>
         ${open ? debtItemsHtml(d) : ''}
-        ${linkable && !d.clientId ? `<div class="row-wrap" style="gap:6px; margin-top:6px;"><select id="dl_${esc(d.id)}" style="flex:1; min-width:150px;"><option value="">— associar a um cliente —</option>${state.data.clients.slice().sort((a,b)=>a.name.localeCompare(b.name)).map(c=>`<option value="${c.id}">${esc(c.name)}</option>`).join('')}</select><button class="btn btn-secondary btn-sm" onclick="App.debtLink('${esc(d.id)}')">Associar</button></div>` : ''}
+        ${linkable && !d.clientId ? (()=>{
+          const cand = debtCandidates(d.xlName || d.clientName), candIds = new Set(cand.map(x=>x.id));
+          const sel = (state.debtSel||{})[d.id] || (cand[0] ? cand[0].id : '');
+          const rest = state.data.clients.slice().sort((a,b)=>a.name.localeCompare(b.name)).filter(c=>!candIds.has(c.id));
+          const opt = c => `<option value="${c.id}" ${sel===c.id?'selected':''}>${esc(c.name)}</option>`;
+          return `<div class="row-wrap" style="gap:6px; margin-top:6px;"><select id="dl_${esc(d.id)}" style="flex:1; min-width:150px;" onchange="App.debtSelect('${esc(d.id)}', this.value)"><option value="">— associar a um cliente —</option>${cand.length ? `<optgroup label="Sugestões">${cand.map(opt).join('')}</optgroup>` : ''}<optgroup label="Todos os clientes">${rest.map(opt).join('')}</optgroup></select><button class="btn btn-secondary btn-sm" onclick="App.debtLink('${esc(d.id)}')">Associar</button></div>`;
+        })() : ''}
       </div>
       <div class="row-wrap" style="gap:6px;"><button class="btn btn-ghost btn-sm" onclick="App.debtToggle('${esc(d.id)}')">${open ? 'Fechar' : 'Detalhe'}</button>${d.clientId ? `<button class="btn btn-secondary btn-sm" onclick="App.startVisitFor('${d.clientId}')">Visitar</button>` : ''}</div>
     </div>`;
@@ -6933,6 +6985,13 @@ function(t){t.__bidiEngine__=t.prototype.__bidiEngine__=function(t){var r,n,i,a,
       ${list.length ? `
       <div class="statgrid"><div class="stat-tile"><div class="stat-num mono" style="font-size:20px;">${esc(fmtMT(total))}</div><div class="stat-label">Dívida total (${list.length} clientes)</div></div>
       ${Object.entries(byV).sort((a,b)=>b[1]-a[1]).map(([k,v])=>`<div class="stat-tile"><div class="stat-num mono" style="font-size:17px;">${esc(fmtMT(v))}</div><div class="stat-label">${esc(k)}</div></div>`).join('')}</div>
+      ${(()=>{ const un = list.filter(d=>!d.clientId).length; if(!un) return ''; const pairs = state.debtAuto; return `<div class="stack" style="gap:8px; border:1px solid var(--border); border-radius:var(--radius); padding:10px 12px; background:var(--surface-2);">
+        <div class="client-name">${un} cliente(s) sem associação</div>
+        ${pairs ? `<div class="hint" style="margin:0;">${pairs.length ? 'Associações sugeridas (nomes parecidos, uma só hipótese):' : 'Não há sugestões automáticas seguras; associe um a um.'}</div>
+          ${pairs.map(x=>`<div class="hint" style="margin:0;">${esc(x.from)} → <b>${esc(x.to)}</b> (${esc(fmtMT(x.debt))})</div>`).join('')}
+          <div class="row-wrap" style="gap:8px;">${pairs.length ? `<button class="btn btn-primary btn-sm" onclick="App.debtAutoConfirm()" ${state.debtAutoBusy?'disabled':''}>${state.debtAutoBusy ? 'A associar…' : 'Confirmar ' + pairs.length + ' associação(ões)'}</button>` : ''}<button class="btn btn-ghost btn-sm" onclick="App.debtAutoCancel()">Fechar</button></div>`
+        : `<button class="btn btn-secondary btn-sm" style="align-self:flex-start;" onclick="App.debtAutoSuggest()">Sugerir associações automáticas</button>`}
+      </div>`; })()}
       <div class="field"><label for="debtVendorSel">Vendedor</label><select id="debtVendorSel" onchange="App.debtVendor(this.value)"><option value="">Todos</option>${state.data.vendors.map(v=>`<option value="${v.id}" ${fv===v.id?'selected':''}>${esc(v.name)}</option>`).join('')}</select></div>
       <div class="stack" style="gap:8px;">${shown.slice(0,40).map(d=>debtCardHtml(d, true, true)).join('')}${shown.length>40 ? `<div class="hint" style="margin:0;">+ ${shown.length-40} clientes (filtre por vendedor)</div>` : ''}</div>` : ''}
     </div>`;
@@ -10347,19 +10406,21 @@ function(t){t.__bidiEngine__=t.prototype.__bidiEngine__=function(t){var r,n,i,a,
     debtCancel(){ state.debtImp = null; renderView(); },
     debtToggle(id){ state.debtOpen = state.debtOpen===id ? null : id; renderView(); },
     debtVendor(v){ state.debtVendor = v; renderView(); },
+    debtSelect(docId, v){ state.debtSel = { ...(state.debtSel||{}), [docId]: v }; },
+    debtAutoSuggest(){ state.debtAuto = debtAutoPairs(); renderView(); },
+    debtAutoCancel(){ state.debtAuto = null; renderView(); },
+    async debtAutoConfirm(){
+      const pairs = state.debtAuto || []; if(!pairs.length || state.debtAutoBusy) return;
+      state.debtAutoBusy = true; renderView(); let ok = 0;
+      try{ for(const x of pairs){ if(await linkDebtDoc(x.docId, x.clientId)) ok++; } }
+      catch(e){ showToast('Não foi possível associar todos (' + ((e && e.code) || 'erro') + ').'); }
+      state.debtAutoBusy = false; state.debtAuto = null; showToast(ok + ' cliente(s) associado(s).'); renderView();
+    },
     async debtLink(docId){
-      const cid = document.getElementById('dl_'+docId)?.value || ''; const c = cid ? clientById(cid) : null;
-      if(!c){ showToast('Escolha o cliente.'); return; }
-      const d = (state.data.debts||[]).find(x=>x.id===docId); if(!d) return;
-      const ven = (c.vendorId && vendorById(c.vendorId)) || (d.vendorId && vendorById(d.vendorId)) || null;
-      const nd = { ...d }; delete nd.id; nd.clientId = c.id; nd.clientName = c.name; nd.vendorId = ven ? ven.id : null; nd.vendorName = ven ? ven.name : d.vendorName;
-      try{
-        await db.doc('debts/'+c.id).set(nd);
-        if(docId !== c.id) await db.doc('debts/'+docId).delete();
-        const map = { ...(state.data.debtsMap||{}) }; if(d.key) map[d.key] = c.id;
-        await db.doc('settings/debtsMap').set({ map, updatedAt: nowIso() });
-        showToast('Cliente associado.');
-      }catch(e){ showToast('Não foi possível associar.'); }
+      const cid = document.getElementById('dl_'+docId)?.value || (state.debtSel||{})[docId] || '';
+      if(!cid || !clientById(cid)){ showToast('Escolha o cliente.'); return; }
+      try{ await linkDebtDoc(docId, cid); showToast('Cliente associado.'); }
+      catch(e){ showToast('Não foi possível associar (' + ((e && e.code) || 'erro') + ').'); }
     },
     async saveSalesTargets(){
       const vendors = {};
