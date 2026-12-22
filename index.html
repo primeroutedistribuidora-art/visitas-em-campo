@@ -350,6 +350,8 @@
 
   .banner{ display:flex; align-items:center; gap:9px; font-size:12.5px; padding:9px 12px; border-radius:8px; background:var(--status-warn-bg); color:var(--status-warn-fg); font-weight:600; }
   .banner svg{ width:16px; height:16px; flex:none; }
+  .banner.sync{ background:var(--status-neutral-bg, #e8eef7); color:var(--status-neutral-fg, #2c3e66); }
+  .banner.syncok{ background:var(--status-good-bg); color:var(--status-good-fg); }
 
   .product-row{ display:grid; grid-template-columns:minmax(0,1fr) 92px 30px; gap:7px; align-items:center; padding-bottom:10px; border-bottom:1px dashed var(--border); }
   .product-row .prod-prices{ grid-column:1 / 3; display:grid; grid-template-columns:1fr 1fr; gap:7px; }
@@ -875,7 +877,7 @@ function(t){t.__bidiEngine__=t.prototype.__bidiEngine__=function(t){var r,n,i,a,
     mgrReportExportOpen:false, mgrReportExporting:false,
     mgrCompCanal:'', mgrCompTipo:'', mgrCompCat:'', mgrCompListCat:'', mgrCompListName:'',
     mgrProdTab:'own', mgrCompNew:{ competitor:'', product:'', category:'' }, mgrCompEditId:null, mgrCompDraft:{ competitor:'', product:'', category:'' },
-    mgrEditVendorId:null, mgrEditVendorName:'', mgrEditVendorPhone:'', wkWeek:'', wkEdits:{},
+    mgrEditVendorId:null, mgrEditVendorName:'', mgrEditVendorPhone:'', mgrEditVendorEmail:'', wkWeek:'', wkEdits:{},
     mgrEditClientId:null,
     mgrEditClient:{ gps:null, gpsStatus:null },
     mgrEditVisitId:null,
@@ -1177,7 +1179,10 @@ function(t){t.__bidiEngine__=t.prototype.__bidiEngine__=function(t){var r,n,i,a,
       if(typeof it === 'string') return { name: it, active: true, category: defaultByName[it] || 'Outros' };
       if(it && typeof it === 'object' && it.name){
         const category = (typeof it.category==='string' && it.category.trim()) ? it.category.trim() : (defaultByName[it.name] || 'Outros');
-        return { name: it.name, active: it.active !== false, category, description: (typeof it.description==='string') ? it.description : '', supplier: (typeof it.supplier==='string') ? it.supplier.trim() : '' };
+        const o = { name: it.name, active: it.active !== false, category, description: (typeof it.description==='string') ? it.description : '', supplier: (typeof it.supplier==='string') ? it.supplier.trim() : '' };
+        const pb = numPrice(it.priceBox), pu = numPrice(it.priceUnit);
+        if(pb!=null) o.priceBox = pb; if(pu!=null) o.priceUnit = pu;
+        return o;
       }
       return null;
     }).filter(Boolean);
@@ -1239,12 +1244,27 @@ function(t){t.__bidiEngine__=t.prototype.__bidiEngine__=function(t){var r,n,i,a,
     let code = (e && (e.code || e.message)) || 'erro';
     if(e && e.code==='permission-denied'){ try{ secOnDenied(); }catch(x){} }
     if(where) code += ' em ' + where;   // indica a gravação/leitura que foi recusada, para se poder diagnosticar
-    if(state.dbError !== code){ state.dbError = code; try{ render(); }catch(x){} }
+    if(state.dbError !== code){ state.dbError = code; state.dbErrorAt = nowIso(); try{ render(); }catch(x){} presenceBeat(true); }
   }
   // Escritas: esperam pela confirmação do servidor até 1,5 s; sem rede, ficam em fila no aparelho e a app continua (não bloqueia o trabalho em campo)
   function fbWrite(fn, where){
     let p; try{ p = fn(); }catch(e){ return Promise.reject(e); }
-    const pending = p.then(()=>{ if(where && state.dbErrorWhere===where){ state.dbErrorWhere = null; state.dbError = null; try{ render(); }catch(x){} } }, e=>{ console.error('Firestore:', where, e); if(where) state.dbErrorWhere = where; fbReportError(e, where); throw e; });
+    // gravações de diagnóstico (presença) não contam como "por enviar" nem mostram avisos ao vendedor
+    if(/(^|[ /])presence\//.test(where||'')){ p.catch(()=>{}); return Promise.resolve(); }
+    // contador de gravações ainda por confirmar pelo servidor (sem rede ficam guardadas no aparelho)
+    state.syncN = (state.syncN || 0) + 1;
+    if(!state.syncSince) state.syncSince = Date.now();
+    clearTimeout(fbWrite._t); fbWrite._t = setTimeout(()=>{ if(state.syncN>0) updateSyncBox(); }, 1800);
+    const settle = ok=>{
+      state.syncN = Math.max(0, (state.syncN || 1) - 1);
+      if(state.syncN === 0){
+        const waited = state.syncSince ? Date.now() - state.syncSince : 0;
+        state.syncSince = 0;
+        if(ok && waited > 1800){ state.syncOkAt = Date.now(); showToast('Registos sincronizados com o servidor.'); setTimeout(updateSyncBox, 4200); }
+        updateSyncBox();
+      }
+    };
+    const pending = p.then(()=>{ settle(true); if(where && state.dbErrorWhere===where){ state.dbErrorWhere = null; state.dbError = null; try{ render(); }catch(x){} } }, e=>{ settle(false); console.error('Firestore:', where, e); if(where) state.dbErrorWhere = where; fbReportError(e, where); throw e; });
     pending.catch(()=>{});
     if(typeof navigator!=='undefined' && navigator.onLine===false) return Promise.resolve();
     return Promise.race([pending, new Promise(r=>setTimeout(r, 1500))]);
@@ -1294,11 +1314,12 @@ function(t){t.__bidiEngine__=t.prototype.__bidiEngine__=function(t){var r,n,i,a,
       collection:name=>fbQuery(fs.collection(name)),
       doc:path=>fbDoc(fs.doc(path)),
       flush:()=>Promise.race([fs.waitForPendingWrites(), new Promise(r=>setTimeout(r, 20000))]),
+      waitPending:()=>fs.waitForPendingWrites(),
       isFirebase:true,
     };
   }
   async function initDb(){
-    try{ db = await initFirebaseDb(); }
+    try{ db = await initFirebaseDb(); if(db && db.waitPending){ state.syncBoot = false; const t = setTimeout(()=>{ state.syncBoot = true; updateSyncBox(); }, 2500); db.waitPending().then(()=>{ clearTimeout(t); if(state.syncBoot){ state.syncBoot = false; state.syncOkAt = Date.now(); try{ showToast('Registos sincronizados com o servidor.'); updateSyncBox(); setTimeout(updateSyncBox, 4200); }catch(e){} } }).catch(()=>{ clearTimeout(t); }); } }
     catch(e){
       state.dbMode = 'error'; state.fatalMsg = (e && e.message) || 'Erro ao ligar à base de dados.';
       state.ready = true; render(); return;
@@ -1426,8 +1447,8 @@ function(t){t.__bidiEngine__=t.prototype.__bidiEngine__=function(t){var r,n,i,a,
   function secSubscribeRole(role){
     const r = role.role;
     const base = ['vendors','clients','visits','productImages','products','categories','competitors','orders','routes'];
-    if(r==='manager'){ subscribeAll(base.concat(['plans','suppliers','orderUsers'])); secSubscribeDirectory(false); }
-    else if(r==='vendor'){ subscribeAll(base.concat(['plans'])); }
+    if(r==='manager'){ subscribeAll(base.concat(['plans','suppliers','orderUsers','presence','debts'])); secSubscribeDirectory(false); }
+    else if(r==='vendor'){ state.debtsVendorId = role.vendorId || null; subscribeAll(base.concat(['plans','debts'])); }
     else if(r==='supplier'){
       subscribeAll(base);
       db.doc('suppliers/' + role.supplierId).onSnapshot(snap=>{
@@ -1618,7 +1639,12 @@ function(t){t.__bidiEngine__=t.prototype.__bidiEngine__=function(t){var r,n,i,a,
             <span class="chip ${m.weeklyEnabled===false ? 'status-warn' : 'status-good'}">Resumo semanal: ${m.weeklyEnabled===false ? 'desligado' : 'ligado'}</span>
             <span class="visit-meta">Último: ${m.weeklySentAt ? esc(fmtDateTime(m.weeklySentAt)) + (m.weeklyFor ? ' (semana de ' + esc(fmtDateOnly(m.weeklyFor).slice(0,5)) + ')' : '') : 'ainda nenhum'}</span>
           </div>
+          <div class="row-wrap" style="gap:8px; align-items:center;">
+            <span class="chip ${m.remindersEnabled===false ? 'status-warn' : 'status-good'}">Lembretes aos vendedores (16:30): ${m.remindersEnabled===false ? 'desligados' : 'ligados'}</span>
+            <span class="visit-meta">${state.data.vendors.filter(x=>x.email).length} vendedor(es) com email${m.remindersFor ? ' · último: ' + esc(fmtDateOnly(m.remindersFor).slice(0,5)) : ''}</span>
+          </div>
           <div class="row-wrap" style="gap:8px;">
+            <button class="btn btn-secondary btn-sm" onclick="App.ordersRemindersToggle()">${m.remindersEnabled===false ? 'Ligar lembretes' : 'Desligar lembretes'}</button>
             <button class="btn btn-secondary btn-sm" onclick="App.ordersMailToggle()">${m.enabled===false ? 'Ligar envio automático' : 'Desligar envio automático'}</button>
             <button class="btn btn-secondary btn-sm" onclick="App.ordersWeeklyToggle()">${m.weeklyEnabled===false ? 'Ligar resumo semanal' : 'Desligar resumo semanal'}</button>
             <button class="btn btn-ghost btn-sm" onclick="App.ordersMailNewBot()">Gerar nova password do robô</button>
@@ -1679,6 +1705,16 @@ function(t){t.__bidiEngine__=t.prototype.__bidiEngine__=function(t){var r,n,i,a,
       state.plansLoaded = true;
       render();
     }, ()=>{});
+    if(want('debts')){
+      const dq = state.debtsVendorId ? db.collection('debts').where('vendorId','==',state.debtsVendorId) : db.collection('debts');
+      dq.onSnapshot(snap=>{ state.data.debts = snap.docs.map(d=>({ id:d.id, ...d.data() })); render(); }, ()=>{});
+      db.doc('settings/debtsMeta').onSnapshot(snap=>{ state.data.debtsMeta = snap.exists ? snap.data() : null; render(); }, ()=>{});
+      db.doc('settings/debtsMap').onSnapshot(snap=>{ state.data.debtsMap = snap.exists ? (snap.data().map||{}) : {}; }, ()=>{});
+    }
+    if(want('presence')) db.collection('presence').onSnapshot(snap=>{
+      const m = {}; snap.docs.forEach(d=>{ m[d.id] = d.data(); }); state.data.presence = m;
+      if(state.session && state.session.role==='manager' && state.view==='mControl') renderView();
+    }, ()=>{});
     if(want('suppliers')) db.collection('suppliers').onSnapshot(snap=>{
       state.data.suppliers = snap.docs.map(d=>({ id:d.id, ...d.data() })).sort((a,b)=>String(a.name||'').localeCompare(String(b.name||'')));
       state.suppliersLoaded = true;
@@ -1727,6 +1763,10 @@ function(t){t.__bidiEngine__=t.prototype.__bidiEngine__=function(t){var r,n,i,a,
     if(want('orders')) db.doc('settings/ordersMail').onSnapshot(snap=>{
       state.data.ordersMail = snap.exists ? snap.data() : null;
       if(state.session && state.session.role==='manager') render();
+    }, ()=>{});
+    if(want('orders')) db.doc('settings/targets').onSnapshot(snap=>{
+      state.data.targets = snap.exists ? (snap.data().vendors || {}) : {};
+      render();
     }, ()=>{});
     if(want('routes')) db.doc('settings/routes').onSnapshot(snap=>{
       state.data.routes = snap.exists ? routesFromDoc(snap.data()) : null;
@@ -2108,6 +2148,7 @@ function(t){t.__bidiEngine__=t.prototype.__bidiEngine__=function(t){var r,n,i,a,
   function orderVisits(){ return state.data.visits.concat(state.data.orderOnly || []); }
   function orderVisitById(id){ return state.data.visits.find(x=>x.id===id) || (state.data.orderOnly || []).find(x=>x.id===id); }
   async function addOrderOnly(body){
+    if(body && Array.isArray(body.orderItems)) body = { ...body, orderItems: stampPrices(body.orderItems) };
     if(!Array.isArray(state.data.orderOnly)) state.data.orderOnly = [];
     if(state.dbMode==='live'){
       const ref = await db.collection('visits').add(body);
@@ -2128,6 +2169,7 @@ function(t){t.__bidiEngine__=t.prototype.__bidiEngine__=function(t){var r,n,i,a,
     });
   }
   async function addVisit(body){
+    if(body && Array.isArray(body.orderItems) && body.orderItems.length) body = { ...body, orderItems: stampPrices(body.orderItems) };
     if(state.dbMode==='live'){
       const ref = await db.collection('visits').add(body);
       state.data.visits.unshift({ id:ref.id, ...body });
@@ -2250,6 +2292,7 @@ function(t){t.__bidiEngine__=t.prototype.__bidiEngine__=function(t){var r,n,i,a,
     if(state.dbMode==='offline') saveOfflineStore();
   }
   async function updateVisit(id, data){
+    if(data && Array.isArray(data.orderItems) && data.orderItems.length){ const cur = orderVisitById(id); data = { ...data, orderItems: stampPrices(data.orderItems, cur && cur.orderItems) }; }
     if(state.dbMode==='live'){
       try{ await db.collection('visits').doc(id).update(data); }catch(e){}
     }
@@ -3136,7 +3179,7 @@ function(t){t.__bidiEngine__=t.prototype.__bidiEngine__=function(t){var r,n,i,a,
     const clients = new Set(mine.concat(ooMine).map(v=>v.clientId));
     const qty = {}, qtyOrder = [], totals = { caixas:0, unidades:0, volume:0, embalagem:0 };
     const byClient = {}, byVendor = {};
-    let orderVisits = 0;
+    let orderVisits = 0, valueTotal = 0, valueMissing = 0;
     mine.concat(ooMine).forEach(v=>{
       const items = (v.orderItems||[]).filter(o=>names.has(o.product));
       if(!items.length) return;
@@ -3150,6 +3193,7 @@ function(t){t.__bidiEngine__=t.prototype.__bidiEngine__=function(t){var r,n,i,a,
         const q = parseFloat(o.quantity) || 0, unit = normOrderUnit(o.unit), key = o.product + '|' + unit;
         if(!(key in qty)){ qty[key] = 0; qtyOrder.push(key); }
         qty[key] += q; totals[unit] += q;
+        const iv = itemValue(o); if(iv==null) valueMissing++; else valueTotal += iv;
       });
     });
     const orders = qtyOrder.map(k=>{ const [product,unit] = k.split('|'); return { product, unit, qty:qty[k] }; }).sort((a,b)=>b.qty-a.qty);
@@ -3177,7 +3221,7 @@ function(t){t.__bidiEngine__=t.prototype.__bidiEngine__=function(t){var r,n,i,a,
     const comp = competitionAggregate(periodVisits, '', '', cats);
     const nd = numericDistribution(periodVisits, '', '', prods.map(p=>p.name));
     return { nd,
-      sup, prods, cats, visits: mine.length, clients: clients.size, orderVisits, orderOnlyN: ooMine.length, totals, orders, shelf, shelfN, shelfAvail,
+      sup, prods, cats, visits: mine.length, clients: clients.size, orderVisits, orderOnlyN: ooMine.length, valueTotal, valueMissing, totals, orders, shelf, shelfN, shelfAvail,
       byClient: Object.values(byClient).sort((a,b)=>b.count-a.count || a.name.localeCompare(b.name)),
       byVendor: Object.values(byVendor).sort((a,b)=>b.count-a.count || a.name.localeCompare(b.name)),
       byChannel, byType, comp, periodLabel: supPeriodLabel(), canal, tipo
@@ -3265,6 +3309,7 @@ function(t){t.__bidiEngine__=t.prototype.__bidiEngine__=function(t){var r,n,i,a,
           ${d.totals.volume ? `<div class="stat-tile"><div class="stat-num mono">${fmtReportCount(d.totals.volume)}</div><div class="stat-label">Volumes encomendados</div></div>` : ''}
           ${d.totals.embalagem ? `<div class="stat-tile"><div class="stat-num mono">${fmtReportCount(d.totals.embalagem)}</div><div class="stat-label">Embalagens encomendadas</div></div>` : ''}
           <div class="stat-tile"><div class="stat-num mono">${d.orderVisits}</div><div class="stat-label">Encomendas</div></div>
+          ${d.valueTotal ? `<div class="stat-tile"><div class="stat-num mono" style="font-size:20px;">${esc(fmtMT(d.valueTotal))}</div><div class="stat-label">Valor das encomendas${d.valueMissing ? ' (' + d.valueMissing + ' linha(s) sem preço)' : ''}</div></div>` : ''}
           ${d.orderOnlyN ? `<div class="stat-tile"><div class="stat-num mono">${d.orderOnlyN}</div><div class="stat-label">Encomendas sem visita (incluídas)</div></div>` : ''}
           <div class="stat-tile"><div class="stat-num mono">${d.shelfN ? Math.round(d.shelfAvail/d.shelfN*100) + '%' : '—'}</div><div class="stat-label">Presença na prateleira</div></div>
         </div>
@@ -3293,7 +3338,7 @@ function(t){t.__bidiEngine__=t.prototype.__bidiEngine__=function(t){var r,n,i,a,
       [{ v:'Visitas com os seus produtos', s:'bold' }, I(d.visits)], [{ v:'Clientes', s:'bold' }, I(d.clients)],
       [{ v:'Caixas encomendadas', s:'bold' }, I(d.totals.caixas)], [{ v:'Unidades encomendadas', s:'bold' }, I(d.totals.unidades)],
       ...(d.totals.volume ? [[{ v:'Volumes encomendados', s:'bold' }, I(d.totals.volume)]] : []), ...(d.totals.embalagem ? [[{ v:'Embalagens encomendadas', s:'bold' }, I(d.totals.embalagem)]] : []),
-      [{ v:'Encomendas', s:'bold' }, I(d.orderVisits)], [{ v:'Encomendas sem visita (incluídas)', s:'bold' }, I(d.orderOnlyN)],
+      [{ v:'Encomendas', s:'bold' }, I(d.orderVisits)], ...(d.valueTotal ? [[{ v:'Valor das encomendas (MT)', s:'bold' }, M(d.valueTotal)]] : []), [{ v:'Encomendas sem visita (incluídas)', s:'bold' }, I(d.orderOnlyN)],
       [{ v:'Presença na prateleira', s:'bold' }, d.shelfN ? { v:d.shelfAvail/d.shelfN, s:'pct' } : '—'],
     ]});
     sheets.push({ name:'Encomendas por produto', freeze:1, widths:[34,12,12], rows:[ H(['Produto','Unidade','Quantidade']), ...d.orders.map(o=>[o.product, o.unit, I(o.qty)]) ]});
@@ -3609,6 +3654,7 @@ function(t){t.__bidiEngine__=t.prototype.__bidiEngine__=function(t){var r,n,i,a,
     { key:'newVisit', label:'Nova visita', icon:'plus' },
     { key:'history', label:'Histórico', icon:'history' },
     { key:'myOrders', label:'Encomendas', icon:'mail' },
+    { key:'myDebts', label:'Dívidas', icon:'warn' },
     { key:'portfolio', label:'Portfólio', icon:'catalog' },
   ];
   const DRIVER_TABS = [
@@ -3626,6 +3672,7 @@ function(t){t.__bidiEngine__=t.prototype.__bidiEngine__=function(t){var r,n,i,a,
     { key:'mClients', label:'Clientes', icon:'clients' },
     { key:'mVendors', label:'Vendedores', icon:'team' },
     { key:'mAgenda', label:'Agenda', icon:'map' },
+    { key:'mControl', label:'Controlo', icon:'warn' },
     { key:'mProducts', label:'Produtos', icon:'box' },
     { key:'portfolio', label:'Portfólio', icon:'catalog' },
     { key:'mOrders', label:'Encomendas', icon:'mail' },
@@ -3685,6 +3732,7 @@ function(t){t.__bidiEngine__=t.prototype.__bidiEngine__=function(t){var r,n,i,a,
         ? `<div class="shell" style="padding-bottom:0;"><div class="banner">${icon('warn')} Problema com a base de dados partilhada (${esc(state.dbError)}). ${/permission/i.test(state.dbError) ? 'Atualize a página; se continuar, toque em "Trocar" e entre outra vez. Se persistir, avise o gestor (indique o texto acima).' : 'Os dados podem não estar a ser guardados.'}</div></div>`
         : '';
 
+    const syncBanner = syncBannerHtml();
     app.innerHTML = `
       <div class="topbar">
         <div class="brand">
@@ -3703,6 +3751,7 @@ function(t){t.__bidiEngine__=t.prototype.__bidiEngine__=function(t){var r,n,i,a,
         </div>
       </div>
       ${offlineBanner}
+      <div id="syncBox">${syncBanner}</div>
       <div class="layout">
         <nav class="nav">
           ${tabs.map(t=>`
@@ -3714,6 +3763,28 @@ function(t){t.__bidiEngine__=t.prototype.__bidiEngine__=function(t){var r,n,i,a,
       </div>
     `;
     renderView();
+  }
+
+  // indicador de sincronização: registos guardados no aparelho que ainda não chegaram ao servidor
+  function syncPendingCount(){ return state.syncN || 0; }
+  function syncBannerHtml(){
+    if(state.dbMode!=='live') return '';
+    const n = syncPendingCount();
+    const offline = (typeof navigator!=='undefined' && navigator.onLine===false);
+    const waited = state.syncSince ? Date.now() - state.syncSince : 0;
+    let txt = '';
+    if(offline) txt = n ? `Sem rede: ${n} ${n===1?'registo':'registos'} por enviar. Ficam guardados neste aparelho e seguem quando houver ligação.` : 'Sem rede: pode continuar a trabalhar; os registos ficam guardados neste aparelho e seguem quando houver ligação.';
+    else if(n && waited > 1800) txt = `A enviar ${n} ${n===1?'registo':'registos'}… mantenha a app aberta.`;
+    else if(state.syncBoot) txt = 'Há registos guardados neste aparelho por enviar. Mantenha a app aberta com rede até confirmar.';
+    if(txt) return `<div class="shell" style="padding-bottom:0;"><div class="banner sync">${icon('warn')} ${esc(txt)}</div></div>`;
+    if(state.syncOkAt && Date.now() - state.syncOkAt < 4000) return `<div class="shell" style="padding-bottom:0;"><div class="banner syncok">✓ Tudo enviado para o servidor.</div></div>`;
+    return '';
+  }
+  // atualiza só o aviso (sem reconstruir a app, para não apagar formulários a meio)
+  function updateSyncBox(){ const el = document.getElementById('syncBox'); if(el) el.innerHTML = syncBannerHtml(); }
+  if(typeof window!=='undefined'){
+    window.addEventListener('online', updateSyncBox);
+    window.addEventListener('offline', updateSyncBox);
   }
 
   function renderView(){
@@ -3736,6 +3807,7 @@ function(t){t.__bidiEngine__=t.prototype.__bidiEngine__=function(t){var r,n,i,a,
       else if(state.view==='mAgenda') html = viewManagerAgenda();
       else if(state.view==='portfolio') html = viewPortfolio();
       else if(state.view==='mWeekly') html = viewManagerWeekly();
+      else if(state.view==='mControl') html = viewManagerControl();
       else html = viewManagerDashboard();
     }else{
       if(state.view==='home') html = viewVendorHome();
@@ -3744,6 +3816,7 @@ function(t){t.__bidiEngine__=t.prototype.__bidiEngine__=function(t){var r,n,i,a,
       else if(state.view==='newVisit') html = viewNewVisit();
       else if(state.view==='history') html = viewVendorHistory();
       else if(state.view==='myOrders') html = viewMyOrders();
+      else if(state.view==='myDebts') html = viewVendorDebts();
       else if(state.view==='portfolio') html = viewPortfolio();
       else html = viewVendorHome();
     }
@@ -4058,6 +4131,41 @@ function(t){t.__bidiEngine__=t.prototype.__bidiEngine__=function(t){var r,n,i,a,
     const done = state.data.visits.filter(v=>{ if(v.vendorId!==vid) return false; const d = localDateStr(v.timestamp); return d>=start && d<=end; }).length;
     return { meta, metaToDate, done };
   }
+  /* ----- Metas de vendas (caixas e valor), mensais por vendedor: settings/targets { vendors:{ id:{ boxes, value } } } ----- */
+  function salesTargetOf(vendorId){ const t = (state.data.targets||{})[vendorId] || {}; return { boxes: numPrice(t.boxes), value: numPrice(t.value) }; }
+  function vendorSalesStats(vendorId, start, end){
+    let boxes = 0, value = 0, missing = 0, orders = 0;
+    orderVisits().forEach(v=>{
+      if(v.vendorId!==vendorId || !(v.orderItems||[]).length) return;
+      const d = localDateStr(v.timestamp); if(d<start || d>end) return;
+      orders++;
+      v.orderItems.forEach(o=>{
+        if(normOrderUnit(o.unit)==='caixas') boxes += parseFloat(String(o.quantity).replace(',','.')) || 0;
+        const iv = itemValue(o); if(iv==null) missing++; else value += iv;
+      });
+    });
+    return { boxes, value, missing, orders };
+  }
+  function salesBarHtml(label, done, target, fmt){
+    const pct = target ? Math.round(done/target*100) : 0, w = Math.max(0, Math.min(100, pct));
+    return `<div class="stack" style="gap:4px;">
+      <div class="row-wrap" style="justify-content:space-between; gap:8px;"><span class="hint" style="margin:0;">${esc(label)}</span><span class="mono" style="font-size:14px; font-weight:600;">${esc(fmt(done))} / ${esc(fmt(target))} · ${pct}%</span></div>
+      <div role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${w}" style="height:8px; border-radius:4px; background:var(--surface-2); overflow:hidden;"><div style="height:100%; width:${w}%; background:${pct>=100?'var(--status-good-fg)':'var(--accent)'}; border-radius:4px;"></div></div>
+    </div>`;
+  }
+  const fmtBoxes = n => (Math.round(n*10)/10).toLocaleString('pt-PT') + ' cx';
+  function vendorSalesGoalCardHtml(vendorId){
+    const t = salesTargetOf(vendorId); if(t.boxes==null && t.value==null) return '';
+    const r = vendorGoalRanges(), st = vendorSalesStats(vendorId, r.ms, r.me);
+    const [y,m] = r.today.split('-').map(Number), dim = new Date(y, m, 0).getDate(), day = parseInt(r.today.slice(8,10),10);
+    const expectedPct = Math.round(day/dim*100);
+    return `<div class="card stack" style="gap:10px;">
+      <div class="section-title" style="margin:0;">Meta de vendas — ${esc(monthLabel(r.today.slice(0,7)))}</div>
+      ${t.boxes!=null ? salesBarHtml('Caixas encomendadas', st.boxes, t.boxes, fmtBoxes) : ''}
+      ${t.value!=null ? salesBarHtml('Valor das encomendas', st.value, t.value, fmtMT) : ''}
+      <div class="hint" style="margin:0;">Já passou ${expectedPct}% do mês.${t.value!=null && st.missing ? ' Há linhas sem preço (não contam para o valor).' : ''}</div>
+    </div>`;
+  }
   function vendorGoalRowHtml(label, sub, st, ready){
     const pct = st.meta ? Math.round(st.done/st.meta*100) : 0;
     const w = Math.max(0, Math.min(100, pct));
@@ -4097,6 +4205,72 @@ function(t){t.__bidiEngine__=t.prototype.__bidiEngine__=function(t){var r,n,i,a,
         ${vendorGoalRowHtml('Este mês', monthLabel(r.today.slice(0,7)), mo, ready)}
       </div>`;
   }
+  /* ============ SEGUIMENTOS (estado "a acompanhar" com data) ============ */
+  function fmtDM(d){ return d && d.length>=10 ? d.slice(8,10)+'/'+d.slice(5,7) : ''; }
+  function followUpFieldHtml(id, value, visible){
+    const min = todayDateStr();
+    return `<div class="field" id="${id}Box" ${visible?'':'hidden'}>
+      <label for="${id}">Data de seguimento (quando voltar a este cliente)</label>
+      <input type="date" id="${id}" value="${esc(value||'')}" min="${min}" />
+      <div class="hint" style="margin:0;">Aparece na sua Agenda e no painel inicial no dia marcado. Opcional.</div>
+    </div>`;
+  }
+  // seguimentos abertos: última visita de cada cliente em "a acompanhar" com data, ainda sem visita posterior
+  function openFollowUps(vendorId){
+    const last = new Map();
+    state.data.visits.forEach(v=>{
+      if(v.orderOnly===true) return;
+      if(vendorId && v.vendorId!==vendorId) return;
+      const o = last.get(v.clientId);
+      if(!o || String(v.timestamp) > String(o.timestamp)) last.set(v.clientId, v);
+    });
+    const today = todayDateStr(), out = [];
+    last.forEach(v=>{
+      if(v.status!=='acompanhar' || !v.followUpDate) return;
+      const c = clientById(v.clientId);
+      if(c && c.inactive===true) return;
+      out.push({ v, clientId:v.clientId, clientName:v.clientName, date:v.followUpDate, overdue: v.followUpDate < today, today: v.followUpDate === today, vendorId:v.vendorId, vendorName:vendorNameOf(v) });
+    });
+    return out.sort((a,b)=> a.date<b.date?-1:a.date>b.date?1:0);
+  }
+  function followUpsCardHtml(vendorId){
+    const list = openFollowUps(vendorId).filter(f=> f.date <= dateAdd(todayDateStr(), 7));
+    if(!list.length) return '';
+    return `<div class="card stack" style="gap:8px;">
+      <div class="section-title" style="margin:0;">Seguimentos (${list.length})</div>
+      ${list.slice(0,8).map(f=>`
+        <div class="client-card">
+          <div style="min-width:0;">
+            <div class="client-name">${esc(f.clientName)}</div>
+            <div class="client-recency chip ${f.overdue?'status-bad':f.today?'status-warn':'status-neutral'}" style="margin-top:6px;">${f.overdue?'Atrasado desde ':f.today?'Hoje · ':'Para '}${esc(fmtDM(f.date))}</div>
+          </div>
+          <button class="btn btn-secondary btn-sm" onclick="App.startVisitFor('${f.clientId}')">Visitar</button>
+        </div>`).join('')}
+      ${list.length>8 ? `<div class="hint" style="margin:0;">+ ${list.length-8} seguimentos</div>` : ''}
+    </div>`;
+  }
+  /* ----- Lembretes dentro da app (vendedor) ----- */
+  function ordersChangedByOthers(){
+    const vid = state.session.vendorId, me = state.session.vendorName;
+    let seen = ''; try{ seen = localStorage.getItem('visitasEmCampo.ordersSeenAt.' + vid) || ''; }catch(e){}
+    return orderVisits().filter(v=>v.vendorId===vid && v.orderEditedBy && v.orderEditedBy!==me && String(v.orderEditedAt||'') > seen && (v.orderItems||[]).length);
+  }
+  function remindersHtml(){
+    const vid = state.session.vendorId, today = todayDateStr(), parts = [];
+    const hour = new Date().getHours();
+    const ag = (state.vendorGoals && state.vendorGoals.vid===vid ? state.vendorGoals.list : []).find(a=>a.date===today);
+    if(ag){
+      const doneIds = new Set(state.data.visits.filter(v=>v.vendorId===vid && localDateStr(v.timestamp)===today).map(v=>v.clientId));
+      const left = (ag.clientIds||[]).filter(id=>activeClientId(id) && !doneIds.has(id));
+      if(left.length){
+        const names = left.slice(0,3).map(id=>(clientById(id)||{}).name).filter(Boolean).join(', ');
+        parts.push(`<div class="banner" style="${hour>=16 ? 'background:var(--status-bad-bg); color:var(--status-bad-fg);' : ''}">${icon('warn')} ${hour>=16 ? 'Fim de tarde: ' : ''}tem ${left.length} cliente(s) da agenda de hoje por visitar${names ? ' (' + esc(names) + (left.length>3?'…':'') + ')' : ''}.</div>`);
+      }
+    }
+    const ch = ordersChangedByOthers();
+    if(ch.length) parts.push(`<div class="banner">${icon('warn')} A gestão alterou ${ch.length} encomenda(s) sua(s): ${esc(ch.slice(0,3).map(v=>v.clientName).join(', '))}${ch.length>3?'…':''}. <button class="btn btn-ghost btn-sm" onclick="App.goto('myOrders')">Ver</button> <button class="btn btn-ghost btn-sm" onclick="App.remindersSeen()">Já vi</button></div>`);
+    return parts.length ? `<div class="stack" style="gap:8px;">${parts.join('')}</div>` : '';
+  }
   function viewVendorHome(){
     const vId = state.session.vendorId;
     const myVisits = state.data.visits.filter(v=>v.vendorId===vId);
@@ -4117,7 +4291,10 @@ function(t){t.__bidiEngine__=t.prototype.__bidiEngine__=function(t){var r,n,i,a,
     return `
       <div class="stack">
         <h2>Olá, ${esc(state.session.vendorName)}</h2>
+        ${remindersHtml()}
         ${vendorGoalCardHtml()}
+        ${vendorSalesGoalCardHtml(vId)}
+        ${followUpsCardHtml(vId)}
         <div class="statgrid">
           <div class="stat-tile"><div class="stat-num mono">${todayCount}</div><div class="stat-label">Visitas hoje</div></div>
           <div class="stat-tile"><div class="stat-num mono">${weekCount}</div><div class="stat-label">Últimos 7 dias</div></div>
@@ -4571,6 +4748,7 @@ function(t){t.__bidiEngine__=t.prototype.__bidiEngine__=function(t){var r,n,i,a,
     if(!c) return '';
     const act = nvActiveNow(), was = clientIsActive(c);
     return `
+      ${debtChipForClient(c.id)}
       <div class="field" style="margin:0;">
         <label>Estabelecimento ativo?</label>
         <div class="row-wrap" style="gap:8px;">
@@ -4620,6 +4798,7 @@ function(t){t.__bidiEngine__=t.prototype.__bidiEngine__=function(t){var r,n,i,a,
 
         <div class="card stack" style="gap:12px;">
           <div class="section-title">5. Encomenda</div>
+          <div id="nvQuick">${quickOrderHtml(state.nv.clientId, 'nvEncomenda')}</div>
           <div id="nvEncomenda" class="stack" style="gap:7px;" oninput="App.autoSaleStatus('nv')" onchange="App.autoSaleStatus('nv')"></div>
           <button class="btn btn-ghost" style="align-self:flex-start;" onclick="App.addOrderRow()">${icon('plus')} Adicionar produto à encomenda</button>
           <div class="stack" style="gap:10px; border-top:1px solid var(--border); padding-top:12px;">
@@ -4636,6 +4815,7 @@ function(t){t.__bidiEngine__=t.prototype.__bidiEngine__=function(t){var r,n,i,a,
               <button type="button" data-key="${key}" class="status-opt ${m.cls} ${state.nv.status===key?'picked':''}" onclick="App.pickNvStatus('${key}', this)">${esc(m.label)}</button>
             `).join('')}
           </div>
+          ${followUpFieldHtml('nvFollow', '', state.nv.status==='acompanhar')}
           <div class="field">
             <label for="nvNotas">Notas / observações</label>
             <textarea id="nvNotas" placeholder="Ex: cliente pediu nova visita em 2 semanas; interesse em novo catálogo…"></textarea>
@@ -4726,6 +4906,47 @@ function(t){t.__bidiEngine__=t.prototype.__bidiEngine__=function(t){var r,n,i,a,
     const vid = state.session.vendorId;
     return orderVisits().filter(v=>v.vendorId===vid && (v.orderItems||[]).length).sort((a,b)=> a.timestamp<b.timestamp ? 1 : -1);
   }
+  /* ============ REGISTO RÁPIDO: repetir última encomenda e favoritos do cliente ============ */
+  function clientOrderHistory(clientId){
+    return orderVisits().filter(v=>v.clientId===clientId && (v.orderItems||[]).length)
+      .sort((a,b)=> String(a.timestamp)<String(b.timestamp) ? 1 : -1);
+  }
+  function clientFavorites(clientId, limit){
+    const act = activeProductNames();
+    const map = new Map();
+    clientOrderHistory(clientId).slice(0,12).forEach(v=>{
+      (v.orderItems||[]).forEach(o=>{
+        if(!o.product || !act.includes(o.product)) return;
+        const e = map.get(o.product) || { product:o.product, n:0, quantity:o.quantity, unit:o.unit };
+        e.n++; map.set(o.product, e);   // quantidade/unidade da encomenda mais recente (primeira vista)
+      });
+    });
+    return Array.from(map.values()).sort((a,b)=> b.n - a.n).slice(0, limit||6);
+  }
+  function quickOrderHtml(clientId, containerId){
+    if(!clientId) return '';
+    const hist = clientOrderHistory(clientId);
+    if(!hist.length) return `<div class="hint" style="margin:0;">Sem encomendas anteriores deste cliente. Depois da primeira, aparecem aqui atalhos para repetir.</div>`;
+    const last = hist[0];
+    const favs = clientFavorites(clientId, 6);
+    const d = String(last.timestamp).slice(0,10);
+    return `<div class="stack" style="gap:7px; border:1px dashed var(--border); border-radius:var(--radius); padding:9px 11px;">
+      <button type="button" class="btn btn-secondary btn-sm" style="align-self:flex-start;" onclick="App.quickRepeat('${esc(clientId)}','${containerId}')">↻ Repetir a última encomenda (${esc(fmtDM(d))} · ${(last.orderItems||[]).length} produto${(last.orderItems||[]).length===1?'':'s'})</button>
+      ${favs.length ? `<div class="hint" style="margin:0;">Favoritos deste cliente:</div>
+      <div class="row-wrap" style="gap:6px;">${favs.map(f=>`<button type="button" class="chip status-neutral" style="cursor:pointer; border:0;" data-prod="${esc(f.product)}" data-qty="${esc(f.quantity||'')}" data-unit="${esc(f.unit||'')}" onclick="App.quickAddFav(this,'${containerId}')">+ ${esc(f.product)}</button>`).join('')}</div>` : ''}
+    </div>`;
+  }
+  function quickClearEmptyRows(box){
+    Array.from(box.querySelectorAll('.order-row')).forEach(r=>{
+      const n = r.querySelector('.nv-order-name'), q = r.querySelector('.nv-order-qty');
+      if(!(n && n.value) && !(q && q.value)) r.remove();
+    });
+  }
+  function quickAppendRow(box, o){
+    const exist = Array.from(box.querySelectorAll('.order-row')).find(r=> r.querySelector('.nv-order-name').value === o.product);
+    if(exist){ const q = exist.querySelector('.nv-order-qty'); if(q && !q.value) q.value = o.quantity || ''; return false; }
+    const div = document.createElement('div'); div.innerHTML = orderRowHtml(o).trim(); box.appendChild(div.firstChild); return true;
+  }
   function moNewFormHtml(){
     const clients = visibleClients().filter(clientIsActive).sort((a,b)=>a.name.localeCompare(b.name));
     return `
@@ -4734,8 +4955,9 @@ function(t){t.__bidiEngine__=t.prototype.__bidiEngine__=function(t){var r,n,i,a,
         <div class="hint" style="margin:0;">Para registar uma encomenda sem ter visitado o cliente. Não conta como visita.</div>
         <div class="field">
           <label for="noClient">Cliente</label>
-          <select id="noClient"><option value="">— escolher —</option>${clients.map(c=>`<option value="${c.id}">${esc(c.name)}${c.clientNumber ? ' · Nº ' + esc(c.clientNumber) : ''}</option>`).join('')}</select>
+          <select id="noClient" onchange="App.noClientChange(this.value)"><option value="">— escolher —</option>${clients.map(c=>`<option value="${c.id}">${esc(c.name)}${c.clientNumber ? ' · Nº ' + esc(c.clientNumber) : ''}</option>`).join('')}</select>
         </div>
+        <div id="noQuick"></div>
         <div id="noRows" class="stack" style="gap:7px;">${orderRowHtml()}</div>
         <button class="btn btn-ghost" style="align-self:flex-start;" onclick="App.moAddRow('noRows')">${icon('plus')} Adicionar produto</button>
         <div class="field"><label for="noNotes">Notas (opcional)</label><textarea id="noNotes" placeholder="Ex: o cliente pediu por telefone; entregar de manhã"></textarea></div>
@@ -4963,7 +5185,7 @@ function(t){t.__bidiEngine__=t.prototype.__bidiEngine__=function(t){var r,n,i,a,
     const unitLabel = u => ORDER_UNIT_SHORT[normOrderUnit(u)];
     const text = items.map(o=>`${esc(o.product)} — ${esc(o.quantity)} ${unitLabel(o.unit)}`).join('; ');
     return `<div class="visit-notes">${icon('box')} Encomenda: ${text}</div>
-      <div>${deliveryChipHtml(v)}${v.orderOnly ? ' <span class="chip status-neutral">Sem visita</span>' : ''}${v.orderEditedBy ? ` <span class="chip status-neutral">Editada por ${esc(v.orderEditedBy)}${v.orderEditedAt ? ' · ' + esc(fmtDateTime(v.orderEditedAt)) : ''}</span>` : ''}${attemptChipHtml(v)}</div>${orderPartialHtml(v)}${orderPrevHtml(v)}`;
+      <div>${deliveryChipHtml(v)}${orderValueChipHtml(v)}${v.orderOnly ? ' <span class="chip status-neutral">Sem visita</span>' : ''}${v.orderEditedBy ? ` <span class="chip status-neutral">Editada por ${esc(v.orderEditedBy)}${v.orderEditedAt ? ' · ' + esc(fmtDateTime(v.orderEditedAt)) : ''}</span>` : ''}${attemptChipHtml(v)}</div>${orderPartialHtml(v)}${orderPrevHtml(v)}`;
   }
   const FAIL_REASONS = ['Cliente fechado','Cliente ausente','Cliente recusou a encomenda','Sem stock','Morada não encontrada','Outro motivo'];
   const PARTIAL_REASONS = ['Sem stock','Cliente recusou parte','Produto danificado','Outro motivo'];
@@ -5213,6 +5435,46 @@ function(t){t.__bidiEngine__=t.prototype.__bidiEngine__=function(t){var r,n,i,a,
     }
     const n = parseFloat(t);
     return isFinite(n) ? n : null;
+  }
+  /* ============ PREÇOS DE VENDA (tabela por produto) e valor das encomendas ============ */
+  // priceBox = preço da caixa (ou volume); priceUnit = preço da unidade (ou embalagem). O preço de cada linha fica gravado na encomenda (o.price).
+  function numPrice(x){ if(x==null || x==='') return null; const n = parseFloat(String(x).replace(/\s/g,'').replace(',','.')); return isFinite(n) && n>0 ? n : null; }
+  function productPrice(name, unit){
+    const p = (state.data.products||[]).find(x=>x.name===name); if(!p) return null;
+    const u = normOrderUnit(unit);
+    return numPrice(u==='caixas' || u==='volume' ? p.priceBox : p.priceUnit);
+  }
+  function itemUnitPrice(o){ const sp = numPrice(o && o.price); return sp!=null ? sp : productPrice(o.product, o.unit); }
+  function itemValue(o){ const pr = itemUnitPrice(o), q = parseFloat(String(o.quantity).replace(',','.')); return pr!=null && q>0 ? pr*q : null; }
+  // valor de uma encomenda (opcionalmente só das linhas aceites por keep): { total, missing, priced }
+  function orderValueInfo(v, keep){
+    let total = 0, missing = 0, priced = 0;
+    (v.orderItems||[]).forEach(o=>{
+      if(keep && !keep(o)) return;
+      const val = itemValue(o);
+      if(val==null) missing++; else { total += val; priced++; }
+    });
+    return { total, missing, priced };
+  }
+  // grava o preço de cada linha na encomenda (mantém o preço já gravado se a linha não mudou de produto/unidade)
+  function stampPrices(items, oldItems){
+    if(!Array.isArray(items)) return items;
+    const old = {}; (oldItems||[]).forEach(o=>{ const sp = numPrice(o.price); if(sp!=null) old[o.product+'|'+normOrderUnit(o.unit)] = sp; });
+    return items.map(o=>{
+      const k = o.product+'|'+normOrderUnit(o.unit);
+      const pr = old[k]!=null ? old[k] : productPrice(o.product, o.unit);
+      const out = { ...o }; if(pr!=null) out.price = pr; else delete out.price; return out;
+    });
+  }
+  function canSeePrices(){
+    const se = state.session; if(!se) return false;
+    if(se.role==='orders') return !isDriverSession();
+    return true;
+  }
+  function orderValueChipHtml(v){
+    if(!canSeePrices()) return '';
+    const i = orderValueInfo(v); if(!i.priced) return '';
+    return ` <span class="chip status-neutral">Valor: ${esc(fmtMT(i.total))}${i.missing ? ' (+' + i.missing + ' sem preço)' : ''}</span>`;
   }
   function fmtMT(n){ return n.toLocaleString('pt-PT',{ minimumFractionDigits:2, maximumFractionDigits:2 }) + ' MT'; }
   function priceText(raw){ const n = parsePriceNum(raw); return n==null ? (raw ? esc(raw) : '') : fmtMT(n); }
@@ -5628,6 +5890,7 @@ function(t){t.__bidiEngine__=t.prototype.__bidiEngine__=function(t){var r,n,i,a,
           <div class="visit-meta">${fmtDateTime(v.timestamp)}${showVendor ? ' · ' + esc(vendorNameOf(v)) : ''}</div>
           ${v.clientActive===false ? `<div class="visit-footer"><span class="chip status-bad">Estabelecimento marcado como inativo</span></div>` : ''}
           ${v.notes ? `<div class="visit-notes">${esc(v.notes)}</div>` : ''}
+          ${v.status==='acompanhar' && v.followUpDate ? `<div class="visit-footer"><span class="chip ${v.followUpDate<todayDateStr()?'status-bad':'status-warn'}">Seguimento: ${esc(fmtDM(v.followUpDate))}</span></div>` : ''}
           ${orderItemsLine(v)}
           ${competitionLine(v)}
           ${allowDelivery && orderCount && state.deliveryEditId===v.id ? `
@@ -5703,6 +5966,7 @@ function(t){t.__bidiEngine__=t.prototype.__bidiEngine__=function(t){var r,n,i,a,
             `).join('')}
           </div>
         </div>
+        ${followUpFieldHtml('mvEditFollow', v.followUpDate||'', (state.mgrEditVisitStatus||v.status)==='acompanhar')}
         <div class="field">
           <label for="mvEditNotas">Notas / observações</label>
           <textarea id="mvEditNotas">${esc(v.notes||'')}</textarea>
@@ -5781,6 +6045,22 @@ function(t){t.__bidiEngine__=t.prototype.__bidiEngine__=function(t){var r,n,i,a,
     const input = document.getElementById('agendaAddSearch');
     if(el) el.innerHTML = agendaAddListHtml(input ? input.value : '');
   }
+  function agendaFollowUpsHtml(date){
+    const inDay = new Set(state.agenda.clientIds || []);
+    const list = openFollowUps(state.session.vendorId).filter(f=> f.date <= date && !inDay.has(f.clientId));
+    if(!list.length) return '';
+    return `<div class="card stack" style="gap:8px;">
+      <div class="section-title" style="margin:0;">Seguimentos para este dia (${list.length})</div>
+      ${list.map(f=>`
+        <div class="client-card">
+          <div style="min-width:0;">
+            <div class="client-name">${esc(f.clientName)}</div>
+            <div class="client-recency chip ${f.date<todayDateStr()?'status-bad':'status-warn'}" style="margin-top:6px;">Seguimento ${esc(fmtDM(f.date))}</div>
+          </div>
+          <button class="btn btn-secondary btn-sm" onclick="App.addToAgenda('${f.clientId}')">${icon('plus')} Adicionar</button>
+        </div>`).join('')}
+    </div>`;
+  }
   function viewAgenda(){
     const date = state.agenda.date || todayDateStr();
     const orderedClients = state.agenda.clientIds.map(id=>clientById(id)).filter(c=>c && c.inactive!==true);
@@ -5805,6 +6085,7 @@ function(t){t.__bidiEngine__=t.prototype.__bidiEngine__=function(t){var r,n,i,a,
         </div>
 
         ${state.agenda.loading ? `<div class="empty-state"><p>A carregar agenda…</p></div>` : `
+        ${agendaFollowUpsHtml(date)}
         <div class="card stack" style="gap:10px;">
           ${state.agenda.updatedBy==='plan' ? `<div><span class="chip status-good">Plano mensal confirmado pelo gestor</span> <span class="hint">Pode ajustar a ordem e guardar.</span></div>` : ''}
           ${state.agenda.updatedBy==='manager' ? `<div><span class="chip status-good">Organizada pelo gestor</span> <span class="hint">Pode ajustá-la e guardar.</span></div>` : ''}
@@ -6342,6 +6623,336 @@ function(t){t.__bidiEngine__=t.prototype.__bidiEngine__=function(t){var r,n,i,a,
     return out;
   }
 
+  /* ============ GESTOR: CONTROLO (alertas, metas de vendas, estado da ligação) ============ */
+  const APP_VERSION = 'v68';
+  function weekdaysBetween(fromStr, toStr){   // dias úteis (seg-sáb) estritamente entre duas datas (exclui ambas)
+    let n = 0, d = dateAdd(fromStr, 1);
+    while(d < toStr){ const dow = new Date(d + 'T12:00:00').getDay(); if(dow!==0) n++; d = dateAdd(d, 1); }
+    return n;
+  }
+  function computeAlerts(){
+    const today = todayDateStr(), vis = state.data.visits;
+    const lastByClient = {}, lastByVendor = {};
+    vis.forEach(v=>{
+      const d = localDateStr(v.timestamp);
+      if(!lastByClient[v.clientId] || d > lastByClient[v.clientId]) lastByClient[v.clientId] = d;
+      if(!lastByVendor[v.vendorId] || d > lastByVendor[v.vendorId]) lastByVendor[v.vendorId] = d;
+    });
+    const dayDiff = (a,b)=> Math.round((new Date(b+'T12:00:00') - new Date(a+'T12:00:00'))/86400000);
+    const out = [];
+    // 1. clientes semanais há mais de 10 dias sem visita
+    const wk = {};
+    state.data.clients.filter(c=>c.inactive!==true && c.visitFrequency==='semanal').forEach(c=>{
+      const last = lastByClient[c.id]; const days = last ? dayDiff(last, today) : null;
+      if(days==null || days > 10){ const vn = (vendorById(c.vendorId)||{}).name || 'Sem vendedor'; (wk[vn] = wk[vn] || []).push({ name:c.name, days }); }
+    });
+    const wkAll = Object.entries(wk);
+    if(wkAll.length) out.push({ key:'semanal', sev:'warn', title:'Clientes semanais sem visita há mais de 10 dias', total:wkAll.reduce((n,[,a])=>n+a.length,0),
+      lines: wkAll.map(([vn,a])=> `${vn}: ${a.length} cliente(s) — ` + a.sort((x,y)=>(y.days??9999)-(x.days??9999)).slice(0,4).map(x=>`${x.name} (${x.days==null?'nunca':x.days+' d'})`).join(', ') + (a.length>4?'…':'')) });
+    // 2. vendedor sem atividade (só vendedores com visitas nos últimos 30 dias)
+    const ina = [];
+    state.data.vendors.forEach(v=>{
+      const last = lastByVendor[v.id]; if(!last) return;
+      if(dayDiff(last, today) > 30) return;
+      const du = weekdaysBetween(last, today);
+      if(du >= 2) ina.push(`${v.name}: sem visitas há ${du} dias úteis (última a ${fmtDM(last)})`);
+    });
+    if(ina.length) out.push({ key:'inativo', sev:'bad', title:'Vendedor sem atividade', total:ina.length, lines:ina });
+    // 3. conversão baixa (14 dias, mínimo 8 visitas) e 4. queda de visitas (7 dias vs 7 anteriores)
+    const s14 = dateAdd(today,-13), s7 = dateAdd(today,-6), p7s = dateAdd(today,-13), p7e = dateAdd(today,-7);
+    const conv = [], drop = [];
+    state.data.vendors.forEach(v=>{
+      const mine = vis.filter(x=>x.vendorId===v.id);
+      const l14 = mine.filter(x=>{ const d = localDateStr(x.timestamp); return d>=s14 && d<=today; });
+      if(l14.length >= 8){ const sales = l14.filter(x=>x.status==='venda').length, pct = Math.round(sales/l14.length*100); if(pct < 15) conv.push(`${v.name}: ${pct}% de conversão (${sales} vendas em ${l14.length} visitas, 14 dias)`); }
+      const cur = mine.filter(x=>{ const d = localDateStr(x.timestamp); return d>=s7 && d<=today; }).length;
+      const prev = mine.filter(x=>{ const d = localDateStr(x.timestamp); return d>=p7s && d<=p7e; }).length;
+      if(prev >= 10 && cur <= Math.floor(prev*0.6)) drop.push(`${v.name}: ${cur} visitas nos últimos 7 dias contra ${prev} nos 7 anteriores`);
+    });
+    if(conv.length) out.push({ key:'conv', sev:'warn', title:'Conversão baixa', total:conv.length, lines:conv });
+    if(drop.length) out.push({ key:'queda', sev:'warn', title:'Queda de visitas', total:drop.length, lines:drop });
+    // 5. seguimentos atrasados
+    const fu = openFollowUps().filter(f=>f.overdue);
+    if(fu.length){
+      const by = {}; fu.forEach(f=>{ (by[f.vendorName] = by[f.vendorName] || []).push(f); });
+      out.push({ key:'seguimento', sev:'warn', title:'Seguimentos atrasados', total:fu.length, lines:Object.entries(by).map(([vn,a])=> `${vn}: ${a.length} — ` + a.slice(0,4).map(f=>`${f.clientName} (${fmtDM(f.date)})`).join(', ') + (a.length>4?'…':'')) });
+    }
+    // 6. encomendas por entregar há mais de 7 dias
+    const old = orderVisits().filter(v=>(v.orderItems||[]).length && !isDelivered(v) && dayDiff(localDateStr(v.timestamp), today) > 7);
+    if(old.length){
+      const oldest = old.reduce((a,b)=> String(a.timestamp)<String(b.timestamp)?a:b);
+      out.push({ key:'entregas', sev:'bad', title:'Encomendas por entregar há mais de 7 dias', total:old.length, lines:[`${old.length} encomenda(s); a mais antiga é de ${oldest.clientName} (${fmtDM(localDateStr(oldest.timestamp))}, há ${dayDiff(localDateStr(oldest.timestamp), today)} dias)`] });
+    }
+    return out;
+  }
+  function alertsCountTotal(){ try{ return computeAlerts().length; }catch(e){ return 0; } }
+  function alertsCardHtml(){
+    const al = computeAlerts();
+    return `<div class="card stack" style="gap:10px;">
+      <div class="section-title" style="margin:0;">Sinais de alerta ${al.length ? '(' + al.length + ')' : ''}</div>
+      ${al.length ? al.map(a=>`
+        <div class="stack" style="gap:4px; border-left:3px solid var(--status-${a.sev==='bad'?'bad':'warn'}-fg); padding-left:10px;">
+          <div class="row-wrap" style="gap:8px; align-items:center;"><span class="client-name">${esc(a.title)}</span><span class="chip status-${a.sev==='bad'?'bad':'warn'}">${a.total}</span></div>
+          ${a.lines.map(l=>`<div class="hint" style="margin:0;">${esc(l)}</div>`).join('')}
+        </div>`).join('') : `<div class="empty-state"><p>Sem alertas neste momento.</p></div>`}
+    </div>`;
+  }
+  function salesTargetsCardHtml(){
+    const r = vendorGoalRanges();
+    const vendors = state.data.vendors.slice().sort((a,b)=>a.name.localeCompare(b.name));
+    return `<div class="card stack" style="gap:12px;">
+      <div class="section-title" style="margin:0;">Metas de vendas — ${esc(monthLabel(r.today.slice(0,7)))}</div>
+      <div class="hint" style="margin:0;">Meta mensal por vendedor, em caixas e/ou em valor (MT). O valor usa a tabela de preços dos produtos. Deixe vazio para não definir. A meta repete-se todos os meses.</div>
+      ${vendors.map(v=>{
+        const t = salesTargetOf(v.id), st = vendorSalesStats(v.id, r.ms, r.me);
+        return `<div class="stack" style="gap:6px; border-top:1px solid var(--border); padding-top:10px;">
+          <div class="client-name">${esc(v.name)}</div>
+          <div class="row-wrap" style="gap:10px;">
+            <div class="field" style="flex:1; min-width:130px;"><label for="stB_${v.id}">Caixas / mês</label><input type="number" min="0" step="1" inputmode="numeric" id="stB_${v.id}" value="${t.boxes!=null?esc(t.boxes):''}" /></div>
+            <div class="field" style="flex:1; min-width:130px;"><label for="stV_${v.id}">Valor / mês (MT)</label><input type="number" min="0" step="1" inputmode="numeric" id="stV_${v.id}" value="${t.value!=null?esc(t.value):''}" /></div>
+          </div>
+          <div class="hint" style="margin:0;">Este mês: ${esc(fmtBoxes(st.boxes))}${st.value ? ' · ' + esc(fmtMT(st.value)) : ''} em ${st.orders} encomenda(s)${t.boxes ? ' · ' + Math.round(st.boxes/t.boxes*100) + '% da meta de caixas' : ''}${t.value ? ' · ' + Math.round(st.value/t.value*100) + '% da meta de valor' : ''}</div>
+        </div>`;
+      }).join('')}
+      <button class="btn btn-primary btn-sm" style="align-self:flex-start;" onclick="App.saveSalesTargets()">Guardar metas</button>
+    </div>`;
+  }
+  function ago(iso){
+    if(!iso) return '—';
+    const m = Math.max(0, Math.round((Date.now() - new Date(iso).getTime())/60000));
+    if(m < 1) return 'agora'; if(m < 60) return `há ${m} min`;
+    const h = Math.round(m/60); if(h < 48) return `há ${h} h`;
+    return `há ${Math.round(h/24)} dias`;
+  }
+  function connectionCardHtml(){
+    const pres = state.data.presence || {};
+    const vendors = state.data.vendors.slice().sort((a,b)=>a.name.localeCompare(b.name));
+    const rows = vendors.map(v=>{
+      const p = pres[v.id];
+      if(!p) return `<div class="client-card"><div style="min-width:0;"><div class="client-name">${esc(v.name)}</div><div class="client-addr">Ainda sem sinal desta app (nunca abriu a versão ${APP_VERSION}).</div></div><span class="chip status-neutral">Sem dados</span></div>`;
+      const mins = (Date.now() - new Date(p.at).getTime())/60000;
+      const stale = mins > 60*24*2, old = p.ver && p.ver !== APP_VERSION;
+      const chips = [
+        p.err ? `<span class="chip status-bad">Erro</span>` : '',
+        p.pend>0 ? `<span class="chip status-warn">${p.pend} por enviar</span>` : '',
+        p.online===false ? `<span class="chip status-warn">Sem rede</span>` : '',
+        old ? `<span class="chip status-warn">Versão ${esc(p.ver)}</span>` : '',
+        stale ? `<span class="chip status-neutral">Sem abrir há dias</span>` : '',
+        (!p.err && !(p.pend>0) && !stale && !old && p.online!==false) ? `<span class="chip status-good">OK</span>` : ''
+      ].join(' ');
+      return `<div class="client-card" style="align-items:flex-start;"><div style="min-width:0;">
+        <div class="client-name">${esc(v.name)}</div>
+        <div class="client-addr">Último sinal ${esc(ago(p.at))} · ${esc(p.ver||'?')} · ${esc(p.ua||'')}</div>
+        ${p.err ? `<div class="client-addr" style="color:var(--status-bad-fg);">${esc(p.err)}${p.errAt ? ' · ' + esc(ago(p.errAt)) : ''}</div>` : ''}
+      </div><div class="row-wrap" style="gap:4px; justify-content:flex-end;">${chips}</div></div>`;
+    }).join('');
+    return `<div class="card stack" style="gap:10px;">
+      <div class="section-title" style="margin:0;">Estado da ligação dos vendedores</div>
+      <div class="hint" style="margin:0;">Cada vendedor envia um sinal ao abrir a app e de 5 em 5 minutos. Assim vê quem tem registos por enviar, erros de permissão ou uma versão antiga, sem esperar que o vendedor avise.</div>
+      ${rows || `<div class="empty-state"><p>Sem vendedores.</p></div>`}
+      <div class="hint" style="margin:0;">Este aparelho: ${state.dbMode==='live' ? 'ligado à base de dados' : esc(state.dbMode||'')}${state.secure?' · acesso individual':''} · ${navigator.onLine===false?'sem rede':'com rede'} · ${syncPendingCount()} por enviar${state.dbError ? ' · erro: ' + esc(state.dbError) : ''} · app ${APP_VERSION}</div>
+    </div>`;
+  }
+  function viewManagerControl(){
+    return `<div class="stack">
+      <h2>Controlo</h2>
+      ${alertsCardHtml()}
+      ${managerDebtsCardHtml()}
+      ${salesTargetsCardHtml()}
+      ${connectionCardHtml()}
+    </div>`;
+  }
+  // sinal de presença do vendedor (presence/{vendorId}); não conta como "por enviar" nem mostra erros
+  function presenceBeat(force){
+    try{
+      const se = state.session;
+      if(!se || se.role!=='vendor' || state.dbMode!=='live' || !state.ready) return;
+      const now = Date.now();
+      if(!force && presenceBeat._t && now - presenceBeat._t < 4.5*60000) return;
+      if(force && presenceBeat._t && now - presenceBeat._t < 20000) return;
+      presenceBeat._t = now;
+      const ua = navigator.userAgent || '';
+      const dev = /Android/i.test(ua) ? 'Android' : /iPhone|iPad/i.test(ua) ? 'iPhone' : /Windows/i.test(ua) ? 'Windows' : /Mac/i.test(ua) ? 'Mac' : 'Outro';
+      const br = /Edg\//.test(ua) ? 'Edge' : /Chrome\//.test(ua) ? 'Chrome' : /Safari\//.test(ua) ? 'Safari' : /Firefox\//.test(ua) ? 'Firefox' : '';
+      const doc = { name: se.vendorName || '', at: nowIso(), ver: APP_VERSION, pend: syncPendingCount(), online: navigator.onLine!==false, ua: (dev + (br ? ' · ' + br : '')) };
+      if(state.dbError){ doc.err = String(state.dbError).slice(0,200); doc.errAt = state.dbErrorAt || nowIso(); }
+      db.doc('presence/' + se.vendorId).set(doc);
+    }catch(e){}
+  }
+  if(typeof window!=='undefined'){
+    setInterval(()=>presenceBeat(false), 60000);
+    setTimeout(()=>presenceBeat(true), 6000);
+    document.addEventListener('visibilitychange', ()=>{ if(!document.hidden) presenceBeat(false); });
+    window.addEventListener('online', ()=>presenceBeat(true));
+  }
+
+  /* ============ DÍVIDAS DOS CLIENTES (extrato carregado pelo gestor a partir do Excel de vendas) ============ */
+  // coleção debts/{clientId | x_<hash>}: { clientId, clientName, vendorId, vendorName, debt, credits, openCount, oldestSale, firstDue, items:[{d,brand,total,paid,debt,due,st}], updatedAt }
+  // settings/debtsMeta: { uploadedAt, uploadedBy, fileName, lastSale, totalDebt, clients, unmatched }   settings/debtsMap: { map:{ nomeNormalizado: clientId } }
+  function xlDate(v){
+    const n = parseFloat(v); if(isFinite(n) && n > 20000 && n < 80000) return new Date(Date.UTC(1899,11,30) + Math.round(n)*86400000).toISOString().slice(0,10);
+    const m = /^(\d{4})-(\d{2})-(\d{2})/.exec(String(v||'')); if(m) return m[0];
+    const m2 = /^(\d{1,2})\/(\d{1,2})\/(\d{4})/.exec(String(v||'')); if(m2) return `${m2[3]}-${m2[2].padStart(2,'0')}-${m2[1].padStart(2,'0')}`;
+    return '';
+  }
+  function debtNum(v){ const n = parseFloat(String(v==null?'':v).replace(/\s/g,'').replace(',','.')); return isFinite(n) ? n : 0; }
+  const DEBT_HDR = { date:['data de venda','data venda','data'], vendor:['vendedor'], client:['cliente'], brand:['marca','produto'], total:['valor total','total'], paid:['valor pago','pago'], debt:['divida','dívida'], due:['data para pagamento','vencimento'], status:['status pagamento','estado'] };
+  // devolve todas as folhas que têm colunas Cliente + Divida (o ficheiro tem uma folha por mês e uma folha-resumo "Dividas")
+  function findDebtSheets(sheets){
+    const out = [];
+    sheets.forEach(sh=>{
+      let best = null;
+      for(let r=0; r<Math.min((sh.rows||[]).length, 15); r++){
+        const row = sh.rows[r]; if(!row) continue;
+        const map = {};
+        row.forEach((h,ci)=>{ const k = normKey(h); Object.entries(DEBT_HDR).forEach(([key,al])=>{ if(!(key in map) && al.map(normKey).includes(k)) map[key] = ci; }); });
+        if('client' in map && 'debt' in map){ best = { sheet:sh, map, headerRow:r }; break; }
+      }
+      if(best) out.push(best);
+    });
+    return out;
+  }
+  function parseDebtRows(found){
+    const { sheet, map, headerRow } = found, g = (row,k)=> (k in map) ? row[map[k]] : '';
+    const by = {}; let lastSale = '';
+    for(let r=headerRow+1; r<sheet.rows.length; r++){
+      const row = sheet.rows[r]; if(!row) continue;
+      const name = String(g(row,'client')||'').replace(/\s+/g,' ').trim(); if(!name) continue;
+      const debt = debtNum(g(row,'debt')); if(!debt) continue;
+      const d = xlDate(g(row,'date')); if(d && d > lastSale) lastSale = d;
+      const k = normKey(name);
+      const b = by[k] = by[k] || { key:k, names:{}, vendors:{}, items:[], credits:0, debt:0 };
+      b.names[name] = (b.names[name]||0) + 1;
+      const vn = String(g(row,'vendor')||'').trim(); if(vn) b.vendors[vn] = (b.vendors[vn]||0) + 1;
+      if(debt < 0){ b.debt += -debt; b.items.push({ d, brand:String(g(row,'brand')||'').trim(), total:debtNum(g(row,'total')), paid:debtNum(g(row,'paid')), debt:-debt, due:xlDate(g(row,'due')), st:String(g(row,'status')||'').trim() }); }
+      else b.credits += debt;
+    }
+    const top = o => Object.entries(o).sort((a,b)=>b[1]-a[1])[0]?.[0] || '';
+    return { lastSale, list: Object.values(by).map(b=>({ key:b.key, name:top(b.names), vendorName:top(b.vendors), items:b.items.sort((a,b)=> a.d<b.d?-1:1), debt:Math.round((b.debt - b.credits)*100)/100, credits:b.credits })).filter(x=>x.debt > 0.5) };
+  }
+  function debtDocId(key){ let h = 5381; for(let i=0;i<key.length;i++) h = ((h<<5)+h + key.charCodeAt(i)) >>> 0; return 'x_' + key.replace(/ /g,'-').slice(0,30) + '_' + h.toString(36); }
+  function vendorByFirstName(n){
+    const k = normKey(n); if(!k) return null;
+    return state.data.vendors.find(v=>normKey(v.name)===k) || state.data.vendors.find(v=>normKey(v.name).split(' ')[0]===k.split(' ')[0]) || null;
+  }
+  // liga cada devedor a um cliente da app (nome igual ou associação guardada)
+  function buildDebtDocs(parsed){
+    const byNorm = {}; state.data.clients.forEach(c=>{ const k = normKey(c.name); if(!(k in byNorm)) byNorm[k] = c; });
+    const map = state.data.debtsMap || {};
+    const now = nowIso(), docs = [];
+    parsed.list.forEach(x=>{
+      const cid = map[x.key]; let c = (cid && clientById(cid)) || byNorm[x.key] || null;
+      const ven = (c && c.vendorId && vendorById(c.vendorId)) || vendorByFirstName(x.vendorName);
+      docs.push({ id: c ? c.id : debtDocId(x.key), data:{
+        clientId: c ? c.id : null, clientName: c ? c.name : x.name, xlName: x.name, key:x.key,
+        vendorId: ven ? ven.id : null, vendorName: ven ? ven.name : x.vendorName, debt:x.debt, credits:x.credits, openCount:x.items.length,
+        oldestSale: x.items.length ? x.items[0].d : '', firstDue: x.items.map(i=>i.due).filter(Boolean).sort()[0] || '',
+        items: x.items.slice(-40), updatedAt: now } });
+    });
+    return docs;
+  }
+  async function importDebtsFile(file){
+    state.debtImp = { busy:true, msg:'A ler o ficheiro…' }; renderView();
+    try{
+      const buf = await file.arrayBuffer();
+      const sheets = /\.csv$/i.test(file.name) ? parseCsv(new TextDecoder().decode(buf)) : await readXlsxSheets(buf);
+      const cands = findDebtSheets(sheets);
+      if(!cands.length) throw new Error('Não encontrei uma folha com as colunas "Cliente" e "Divida".');
+      // prefere a folha chamada "Dividas"/"Extrato"; senão, a com mais linhas em dívida
+      let found = null, parsed = null, bestScore = -1;
+      cands.forEach(c=>{
+        const pr = parseDebtRows(c), nameOk = /^(dividas?|extrato|extratos?)$/.test(normKey(c.sheet.name));
+        const score = (nameOk ? 1e6 : 0) + pr.list.reduce((n,x)=>n+x.items.length, 0);
+        if(score > bestScore){ bestScore = score; found = c; parsed = pr; }
+      });
+      const docs = buildDebtDocs(parsed);
+      state.debtImp = { busy:false, fileName:file.name, sheetName:found.sheet.name, lastSale:parsed.lastSale, docs, total: docs.reduce((n,d)=>n+d.data.debt,0), unmatched: docs.filter(d=>!d.data.clientId).length, noVendor: docs.filter(d=>!d.data.vendorId).length };
+    }catch(e){ state.debtImp = { busy:false, error:(e && e.message) || 'Não foi possível ler o ficheiro.' }; }
+    renderView();
+  }
+  async function publishDebts(){
+    const imp = state.debtImp; if(!imp || !imp.docs) return;
+    state.debtImp = { ...imp, busy:true, msg:'A guardar…' }; renderView();
+    try{
+      const keep = new Set(imp.docs.map(d=>d.id));
+      const old = (state.data.debts||[]).filter(d=>!keep.has(d.id));
+      const jobs = imp.docs.map(d=>()=>db.doc('debts/'+d.id).set(d.data)).concat(old.map(d=>()=>db.doc('debts/'+d.id).delete()));
+      for(let i=0;i<jobs.length;i+=10) await Promise.all(jobs.slice(i,i+10).map(f=>f()));
+      await db.doc('settings/debtsMeta').set({ uploadedAt:nowIso(), uploadedBy:actorName(), fileName:imp.fileName, lastSale:imp.lastSale||'', totalDebt:Math.round(imp.total), clients:imp.docs.length, unmatched:imp.unmatched });
+      state.debtImp = null; showToast('Extrato publicado.');
+    }catch(e){ state.debtImp = { ...imp, busy:false, error:'Não foi possível guardar (' + ((e && e.code) || (e && e.message) || 'erro') + '). Se for "permission-denied", faltam as regras das dívidas.' }; }
+    renderView();
+  }
+  function debtOf(clientId){ return (state.data.debts||[]).find(d=>d.clientId===clientId || d.id===clientId) || null; }
+  function debtDaysLate(d){
+    if(!d || !d.firstDue) return null;
+    const diff = Math.round((new Date(todayDateStr()+'T12:00:00') - new Date(d.firstDue+'T12:00:00'))/86400000);
+    return diff;
+  }
+  function debtItemsHtml(d){
+    return `<div class="stack" style="gap:3px; margin-top:6px;">${(d.items||[]).map(i=>`<div class="hint" style="margin:0;">${esc(fmtDM(i.d))} · ${esc(i.brand||'')} · ${esc(fmtMT(i.debt))}${i.paid ? ' (pago ' + esc(fmtMT(i.paid)) + ' de ' + esc(fmtMT(i.total)) + ')' : ''}${i.due ? ' · vence ' + esc(fmtDM(i.due)) : ''}</div>`).join('')}${d.credits ? `<div class="hint" style="margin:0;">Créditos/devoluções abatidos: ${esc(fmtMT(d.credits))}</div>` : ''}</div>`;
+  }
+  function debtCardHtml(d, showVendor, linkable){
+    const late = debtDaysLate(d), open = state.debtOpen === d.id;
+    return `<div class="client-card" style="align-items:flex-start; flex-wrap:wrap;">
+      <div style="min-width:0; flex:1 1 220px;">
+        <div class="client-name">${esc(d.clientName)}</div>
+        <div class="client-addr">${d.openCount} fatura(s) em aberto${d.oldestSale ? ' · desde ' + esc(fmtDM(d.oldestSale)) : ''}${showVendor && d.vendorName ? ' · ' + esc(d.vendorName) : ''}</div>
+        <div class="visit-footer" style="margin-top:5px;"><span class="chip status-bad">${esc(fmtMT(d.debt))}</span>${late!=null && late>0 ? `<span class="chip status-warn">${late} dias de atraso</span>` : ''}${!d.clientId ? `<span class="chip status-neutral">Sem cliente associado</span>` : ''}</div>
+        ${open ? debtItemsHtml(d) : ''}
+        ${linkable && !d.clientId ? `<div class="row-wrap" style="gap:6px; margin-top:6px;"><select id="dl_${esc(d.id)}" style="flex:1; min-width:150px;"><option value="">— associar a um cliente —</option>${state.data.clients.slice().sort((a,b)=>a.name.localeCompare(b.name)).map(c=>`<option value="${c.id}">${esc(c.name)}</option>`).join('')}</select><button class="btn btn-secondary btn-sm" onclick="App.debtLink('${esc(d.id)}')">Associar</button></div>` : ''}
+      </div>
+      <div class="row-wrap" style="gap:6px;"><button class="btn btn-ghost btn-sm" onclick="App.debtToggle('${esc(d.id)}')">${open ? 'Fechar' : 'Detalhe'}</button>${d.clientId ? `<button class="btn btn-secondary btn-sm" onclick="App.startVisitFor('${d.clientId}')">Visitar</button>` : ''}</div>
+    </div>`;
+  }
+  function debtsMetaLine(){
+    const m = state.data.debtsMeta; if(!m) return 'Ainda não foi carregado nenhum extrato.';
+    return `Extrato de ${fmtDateTime(m.uploadedAt)}${m.lastSale ? ' · vendas até ' + fmtDM(m.lastSale) + '/' + m.lastSale.slice(0,4) : ''}. Pagamentos feitos depois dessa data só aparecem no próximo carregamento.`;
+  }
+  function managerDebtsCardHtml(){
+    const list = (state.data.debts||[]).slice().sort((a,b)=>b.debt-a.debt);
+    const total = list.reduce((n,d)=>n+d.debt,0), imp = state.debtImp;
+    const fv = state.debtVendor || '';
+    const shown = list.filter(d=>!fv || d.vendorId===fv);
+    const byV = {}; list.forEach(d=>{ const k = d.vendorName || 'Sem vendedor'; byV[k] = (byV[k]||0) + d.debt; });
+    return `<div class="card stack" style="gap:10px;">
+      <div class="section-title" style="margin:0;">Dívidas dos clientes</div>
+      <div class="hint" style="margin:0;">Carregue o Excel de vendas (folha "Dividas"). Só o gestor e o vendedor de cada cliente veem estas dívidas. Cada carregamento substitui o anterior.</div>
+      <div class="row-wrap" style="gap:8px; align-items:center;">
+        <label class="btn btn-primary btn-sm" style="cursor:pointer;">Carregar extrato (Excel)<input type="file" accept=".xlsx,.csv" style="display:none;" onchange="App.debtFile(this)" /></label>
+        ${imp && imp.busy ? `<span class="hint" style="margin:0;">${esc(imp.msg||'A processar…')}</span>` : ''}
+      </div>
+      ${imp && imp.error ? `<div class="banner">${icon('warn')} ${esc(imp.error)}</div>` : ''}
+      ${imp && imp.docs ? `<div class="stack" style="gap:8px; border:1px solid var(--border); border-radius:var(--radius); padding:10px 12px; background:var(--surface-2);">
+        <div class="client-name">Pré-visualização: ${esc(imp.fileName)} (folha "${esc(imp.sheetName)}")</div>
+        <div class="hint" style="margin:0;">${imp.docs.length} cliente(s) com dívida · total ${esc(fmtMT(imp.total))} · vendas até ${esc(imp.lastSale ? fmtDM(imp.lastSale)+'/'+imp.lastSale.slice(0,4) : '—')}</div>
+        ${imp.unmatched ? `<div class="hint" style="margin:0;">${imp.unmatched} sem cliente igual na app (poderá associá-los depois de publicar).${imp.noVendor ? ' ' + imp.noVendor + ' sem vendedor reconhecido (só o gestor os vê).' : ''}</div>` : ''}
+        <div class="row-wrap" style="gap:8px;"><button class="btn btn-primary btn-sm" onclick="App.debtPublish()" ${imp.busy?'disabled':''}>Publicar extrato</button><button class="btn btn-ghost btn-sm" onclick="App.debtCancel()">Cancelar</button></div>
+      </div>` : ''}
+      <div class="hint" style="margin:0;">${esc(debtsMetaLine())}</div>
+      ${list.length ? `
+      <div class="statgrid"><div class="stat-tile"><div class="stat-num mono" style="font-size:20px;">${esc(fmtMT(total))}</div><div class="stat-label">Dívida total (${list.length} clientes)</div></div>
+      ${Object.entries(byV).sort((a,b)=>b[1]-a[1]).map(([k,v])=>`<div class="stat-tile"><div class="stat-num mono" style="font-size:17px;">${esc(fmtMT(v))}</div><div class="stat-label">${esc(k)}</div></div>`).join('')}</div>
+      <div class="field"><label for="debtVendorSel">Vendedor</label><select id="debtVendorSel" onchange="App.debtVendor(this.value)"><option value="">Todos</option>${state.data.vendors.map(v=>`<option value="${v.id}" ${fv===v.id?'selected':''}>${esc(v.name)}</option>`).join('')}</select></div>
+      <div class="stack" style="gap:8px;">${shown.slice(0,40).map(d=>debtCardHtml(d, true, true)).join('')}${shown.length>40 ? `<div class="hint" style="margin:0;">+ ${shown.length-40} clientes (filtre por vendedor)</div>` : ''}</div>` : ''}
+    </div>`;
+  }
+  function viewVendorDebts(){
+    const vid = state.session.vendorId;
+    const list = (state.data.debts||[]).filter(d=>d.vendorId===vid).sort((a,b)=>b.debt-a.debt);
+    const total = list.reduce((n,d)=>n+d.debt,0);
+    return `<div class="stack">
+      <h2>Dívidas dos meus clientes</h2>
+      <div class="hint" style="margin:0;">${esc(debtsMetaLine())}</div>
+      ${list.length ? `<div class="statgrid"><div class="stat-tile"><div class="stat-num mono" style="font-size:20px;">${esc(fmtMT(total))}</div><div class="stat-label">Total em dívida (${list.length} clientes)</div></div></div>
+      <div class="stack" style="gap:8px;">${list.map(d=>debtCardHtml(d, false, false)).join('')}</div>` : `<div class="empty-state"><p>Sem dívidas registadas para os seus clientes.</p></div>`}
+    </div>`;
+  }
+  function debtChipForClient(clientId){
+    const d = debtOf(clientId); if(!d || !(state.session && (state.session.role==='vendor' || state.session.role==='manager'))) return '';
+    const late = debtDaysLate(d);
+    return `<div class="banner" style="background:var(--status-bad-bg); color:var(--status-bad-fg);">${icon('warn')} Dívida em aberto: ${esc(fmtMT(d.debt))}${late!=null && late>0 ? ' · ' + late + ' dias de atraso' : ''}</div>`;
+  }
   function viewManagerDashboard(){
     const visits = state.data.visits;
     const byStatus = { venda:0, acompanhar:0, sem_interesse:0, ausente:0 };
@@ -6363,6 +6974,7 @@ function(t){t.__bidiEngine__=t.prototype.__bidiEngine__=function(t){var r,n,i,a,
     return `
       <div class="stack">
         <h2>Painel</h2>
+        ${(()=>{ const n = alertsCountTotal(); return n ? `<div class="card row-wrap" style="gap:10px; justify-content:space-between; align-items:center;"><span><b>${n}</b> sinal(is) de alerta a rever</span><button class="btn btn-secondary btn-sm" onclick="App.goto('mControl')">Ver alertas</button></div>` : ''; })()}
         <div class="card stack" style="gap:8px;">
           <div class="row-wrap" style="justify-content:space-between; align-items:center; gap:8px;">
             <div class="section-title" style="margin:0;">Resumo semanal dos vendedores</div>
@@ -6928,6 +7540,10 @@ function(t){t.__bidiEngine__=t.prototype.__bidiEngine__=function(t){var r,n,i,a,
                     <label for="mgrEditVendorPhone">WhatsApp (com indicativo, ex: 258 84 123 4567)</label>
                     <input type="text" id="mgrEditVendorPhone" inputmode="tel" value="${esc(state.mgrEditVendorPhone)}" placeholder="ex: 84 123 4567" oninput="App.mgrEditVendorPhoneInput(this.value)" />
                   </div>
+                  <div class="field">
+                    <label for="mgrEditVendorEmail">Email (para os lembretes de fim de tarde)</label>
+                    <input type="email" id="mgrEditVendorEmail" inputmode="email" value="${esc(state.mgrEditVendorEmail)}" placeholder="ex: nome@gmail.com" oninput="App.mgrEditVendorEmailInput(this.value)" />
+                  </div>
                   <div class="hint">A password não muda. O nome novo passa a aparecer em todo o histórico, relatórios e gráficos. O número serve para enviar o resumo semanal por WhatsApp.</div>
                   <button class="btn btn-primary btn-sm" style="align-self:flex-start;" onclick="App.mgrSaveVendorName('${v.id}')">Guardar</button>
                 </div>` : ''}
@@ -6982,6 +7598,17 @@ function(t){t.__bidiEngine__=t.prototype.__bidiEngine__=function(t){var r,n,i,a,
           <input type="text" id="mgrEditProdSupplier" list="supplierList" placeholder="ex: Distribuidora X" value="${esc(p.supplier||'')}" />
           <datalist id="supplierList">${supplierNames().map(n=>`<option value="${esc(n)}"></option>`).join('')}</datalist>
         </div>
+        <div class="row-wrap" style="gap:10px;">
+          <div class="field" style="flex:1; min-width:150px;">
+            <label for="mgrEditProdPriceBox">Preço de venda — caixa / volume (MT)</label>
+            <input type="number" min="0" step="0.01" inputmode="decimal" id="mgrEditProdPriceBox" value="${p.priceBox!=null?esc(p.priceBox):''}" placeholder="ex: 1250" />
+          </div>
+          <div class="field" style="flex:1; min-width:150px;">
+            <label for="mgrEditProdPriceUnit">Preço de venda — unidade / embalagem (MT)</label>
+            <input type="number" min="0" step="0.01" inputmode="decimal" id="mgrEditProdPriceUnit" value="${p.priceUnit!=null?esc(p.priceUnit):''}" placeholder="ex: 220" />
+          </div>
+        </div>
+        <div class="hint" style="margin:0;">Usado para calcular o valor das encomendas. O preço fica gravado em cada encomenda no momento do registo; alterar aqui não muda encomendas antigas.</div>
         <div class="row-wrap" style="gap:10px;">
           <div class="field" style="flex:1; min-width:170px;">
             <label for="mgrEditProdCat">Categoria</label>
@@ -7223,6 +7850,7 @@ function(t){t.__bidiEngine__=t.prototype.__bidiEngine__=function(t){var r,n,i,a,
                     <div class="client-name">${esc(p.name)}</div>
                     ${p.description ? `<div class="client-addr">${esc(p.description)}</div>` : ''}
                     <div class="client-addr">${p.supplier ? 'Fornecedor: ' + esc(p.supplier) : '<span style="color:var(--ink-faint);">Sem fornecedor</span>'}</div>
+                    <div class="client-addr">${numPrice(p.priceBox)!=null || numPrice(p.priceUnit)!=null ? 'Preço: ' + [numPrice(p.priceBox)!=null ? 'caixa ' + esc(fmtMT(numPrice(p.priceBox))) : '', numPrice(p.priceUnit)!=null ? 'unidade ' + esc(fmtMT(numPrice(p.priceUnit))) : ''].filter(Boolean).join(' · ') : '<span style="color:var(--ink-faint);">Sem preço de venda</span>'}</div>
                     <div class="client-recency">${active ? '<span class="chip status-good">Ativo — visível para vendedores</span>' : '<span class="chip status-neutral">Inativo — oculto dos vendedores</span>'}</div>
                     </div>
                   </div>
@@ -9091,6 +9719,7 @@ function(t){t.__bidiEngine__=t.prototype.__bidiEngine__=function(t){var r,n,i,a,
     pickNvStatus(key, btnEl){
       if(key!=='venda' && App.hasOrderIn('#nvEncomenda')){ showToast('Há uma encomenda registada: o resultado é "Venda realizada". Remova a encomenda para escolher outro.'); return; }
       state.nv.status = key;
+      { const fb = document.getElementById('nvFollowBox'); if(fb) fb.hidden = key!=='acompanhar'; }
       if(btnEl && btnEl.parentElement){
         btnEl.parentElement.querySelectorAll('.status-opt').forEach(b=>b.classList.remove('picked'));
         btnEl.classList.add('picked');
@@ -9147,6 +9776,7 @@ function(t){t.__bidiEngine__=t.prototype.__bidiEngine__=function(t){var r,n,i,a,
     pickMvEditStatus(key, btnEl){
       if(key!=='venda' && App.hasOrderIn('#mvEditEncomenda')){ showToast('Há uma encomenda registada: o resultado é "Venda realizada". Remova a encomenda para escolher outro.'); return; }
       state.mgrEditVisitStatus = key;
+      { const fb = document.getElementById('mvEditFollowBox'); if(fb) fb.hidden = key!=='acompanhar'; }
       if(btnEl && btnEl.parentElement){
         btnEl.parentElement.querySelectorAll('.status-opt').forEach(b=>b.classList.remove('picked'));
         btnEl.classList.add('picked');
@@ -9200,7 +9830,8 @@ function(t){t.__bidiEngine__=t.prototype.__bidiEngine__=function(t){var r,n,i,a,
       const comp = readCompetition('mvEdit');
       if(comp.error){ showToast(comp.error.msg); comp.error.row.scrollIntoView({ block:'center', behavior:'smooth' }); return; }
 
-      const patch = { timestamp, status, notes, productChecks, orderItems, delivery, competition: comp.competition, noCompetition: comp.noCompetition };
+      const fuRaw = (document.getElementById('mvEditFollow')?.value || '').trim();
+      const patch = { timestamp, status, notes, productChecks, orderItems, delivery, competition: comp.competition, noCompetition: comp.noCompetition, followUpDate: status==='acompanhar' && fuRaw ? fuRaw : null };
       if(isV){
         patch.editedByVendorAt = nowIso();
         const norm = a => JSON.stringify((a||[]).map(o=>[o.product, String(parseFloat(o.quantity)), normOrderUnit(o.unit)]));
@@ -9217,6 +9848,8 @@ function(t){t.__bidiEngine__=t.prototype.__bidiEngine__=function(t){var r,n,i,a,
       if(App.hasOrderIn('#nvEncomenda')) state.nv.status = 'venda';
       if(!state.nv.status){ showToast('Selecione o resultado da visita.'); return; }
       const notes = document.getElementById('nvNotas')?.value.trim() || '';
+      const followUpValue = (document.getElementById('nvFollow')?.value || '').trim() || null;
+      if(followUpValue && followUpValue < todayDateStr()){ showToast('A data de seguimento não pode estar no passado.'); return; }
       const pcRes = readProductChecks('#nvProdutos .product-row');
       if(pcRes.error){ showToast(pcRes.error.msg); pcRes.error.row.scrollIntoView({ block:'center', behavior:'smooth' }); return; }
       const productChecks = pcRes.items;
@@ -9256,6 +9889,7 @@ function(t){t.__bidiEngine__=t.prototype.__bidiEngine__=function(t){var r,n,i,a,
         delivery: dres.delivery,
         competition: comp.competition,
         noCompetition: comp.noCompetition,
+        followUpDate: state.nv.status==='acompanhar' ? followUpValue : null,
         gps: gps ? { lat:gps.lat, lng:gps.lng, accuracy:gps.accuracy } : null,
         distanceMeters,
       });
@@ -9284,11 +9918,12 @@ function(t){t.__bidiEngine__=t.prototype.__bidiEngine__=function(t){var r,n,i,a,
     },
     mgrToggleEditVendor(id){
       if(state.mgrEditVendorId===id){ state.mgrEditVendorId = null; }
-      else{ const v = vendorById(id); state.mgrEditVendorId = id; state.mgrEditVendorName = v ? v.name : ''; state.mgrEditVendorPhone = (v && v.phone) || ''; state.mgrResetOpenId = null; }
+      else{ const v = vendorById(id); state.mgrEditVendorId = id; state.mgrEditVendorName = v ? v.name : ''; state.mgrEditVendorPhone = (v && v.phone) || ''; state.mgrEditVendorEmail = (v && v.email) || ''; state.mgrResetOpenId = null; }
       renderView();
     },
     mgrEditVendorInput(val){ state.mgrEditVendorName = val; },
     mgrEditVendorPhoneInput(val){ state.mgrEditVendorPhone = val; },
+    mgrEditVendorEmailInput(val){ state.mgrEditVendorEmail = val; },
     async downloadBackup(){
       if(state.backupBusy) return;
       state.backupBusy = true; renderView();
@@ -9333,14 +9968,16 @@ function(t){t.__bidiEngine__=t.prototype.__bidiEngine__=function(t){var r,n,i,a,
       const phoneRaw = (state.mgrEditVendorPhone||'').trim();
       const phone = normPhoneMz(phoneRaw);
       if(phoneRaw && !phone){ showToast('Número de WhatsApp inválido. Use o indicativo, ex: 258 84 123 4567.'); return; }
-      const nameChanged = name !== v.name, phoneChanged = phone !== (v.phone || '');
-      if(!nameChanged && !phoneChanged){ state.mgrEditVendorId = null; renderView(); return; }
+      const emailRaw = (state.mgrEditVendorEmail||'').trim().toLowerCase();
+      if(emailRaw && !/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(emailRaw)){ showToast('Email inválido.'); return; }
+      const nameChanged = name !== v.name, phoneChanged = phone !== (v.phone || ''), emailChanged = emailRaw !== (v.email || '');
+      if(!nameChanged && !phoneChanged && !emailChanged){ state.mgrEditVendorId = null; renderView(); return; }
       if(nameChanged && state.data.vendors.some(x=>x.id!==id && x.name.trim().toLowerCase()===name.toLowerCase())){
         showToast('Já existe um vendedor com esse nome.'); return;
       }
-      try{ if(nameChanged) await renameVendor(id, name); if(phoneChanged) await setVendorPhone(id, phone); }
+      try{ if(nameChanged) await renameVendor(id, name); if(phoneChanged) await setVendorPhone(id, phone); if(emailChanged){ if(state.dbMode==='live') await db.collection('vendors').doc(id).update({ email: emailRaw }); v.email = emailRaw; if(state.dbMode==='offline') saveOfflineStore(); } }
       catch(e){ showToast('Não foi possível guardar. Tente de novo.'); return; }
-      state.mgrEditVendorId = null; state.mgrEditVendorName = ''; state.mgrEditVendorPhone = '';
+      state.mgrEditVendorId = null; state.mgrEditVendorName = ''; state.mgrEditVendorPhone = ''; state.mgrEditVendorEmail = '';
       showToast('Vendedor atualizado.');
       renderView();
     },
@@ -9458,7 +10095,10 @@ function(t){t.__bidiEngine__=t.prototype.__bidiEngine__=function(t){var r,n,i,a,
       if(current.some((p,i)=> i!==index && p.name.toLowerCase()===name.toLowerCase())){ showToast('Já existe outro produto com esse nome.'); return; }
       const description = (document.getElementById('mgrEditProdDesc')?.value || '').trim();
       const supplier = (document.getElementById('mgrEditProdSupplier')?.value || '').replace(/\s+/g,' ').trim();
-      const updated = current.map((p,i)=> i===index ? { name, active, category, description, supplier } : p);
+      const pbx = numPrice(document.getElementById('mgrEditProdPriceBox')?.value), pun = numPrice(document.getElementById('mgrEditProdPriceUnit')?.value);
+      const upd1 = { name, active, category, description, supplier };
+      if(pbx!=null) upd1.priceBox = pbx; if(pun!=null) upd1.priceUnit = pun;
+      const updated = current.map((p,i)=> i===index ? upd1 : p);
       await saveProducts(updated);
       let renamed = 0;
       if(name !== old.name) renamed = await renameProductInVisits(old.name, name);
@@ -9671,6 +10311,12 @@ function(t){t.__bidiEngine__=t.prototype.__bidiEngine__=function(t){var r,n,i,a,
       try{ await db.doc('settings/ordersMail').set({ enabled: m.enabled===false }, { merge:true }); showToast(m.enabled===false ? 'Envio automático ligado.' : 'Envio automático desligado.'); }
       catch(e){ showToast(secErrMsg(e)); }
     },
+    async ordersRemindersToggle(){
+      const m = state.data.ordersMail || {};
+      try{ await db.doc('settings/ordersMail').set({ remindersEnabled: m.remindersEnabled===false }, { merge:true }); showToast(m.remindersEnabled===false ? 'Lembretes ligados.' : 'Lembretes desligados.'); }
+      catch(e){ showToast(secErrMsg(e)); }
+    },
+    remindersSeen(){ try{ localStorage.setItem('visitasEmCampo.ordersSeenAt.' + state.session.vendorId, nowIso()); }catch(e){} renderView(); },
     async ordersWeeklyToggle(){
       const m = state.data.ordersMail || {};
       try{ await db.doc('settings/ordersMail').set({ weeklyEnabled: m.weeklyEnabled===false }, { merge:true }); showToast(m.weeklyEnabled===false ? 'Resumo semanal ligado.' : 'Resumo semanal desligado.'); }
@@ -9696,6 +10342,54 @@ function(t){t.__bidiEngine__=t.prototype.__bidiEngine__=function(t){var r,n,i,a,
     moToggleNew(){ state.moNewOpen = !state.moNewOpen; state.moEditId = null; renderView(); },
     moToggleEdit(id){ state.moEditId = state.moEditId===id ? null : id; state.moDelId = null; renderView(); },
     moAskDel(id){ state.moDelId = state.moDelId===id ? null : id; renderView(); },
+    debtFile(input){ const f = input.files && input.files[0]; input.value = ''; if(f) importDebtsFile(f); },
+    debtPublish(){ publishDebts(); },
+    debtCancel(){ state.debtImp = null; renderView(); },
+    debtToggle(id){ state.debtOpen = state.debtOpen===id ? null : id; renderView(); },
+    debtVendor(v){ state.debtVendor = v; renderView(); },
+    async debtLink(docId){
+      const cid = document.getElementById('dl_'+docId)?.value || ''; const c = cid ? clientById(cid) : null;
+      if(!c){ showToast('Escolha o cliente.'); return; }
+      const d = (state.data.debts||[]).find(x=>x.id===docId); if(!d) return;
+      const ven = (c.vendorId && vendorById(c.vendorId)) || (d.vendorId && vendorById(d.vendorId)) || null;
+      const nd = { ...d }; delete nd.id; nd.clientId = c.id; nd.clientName = c.name; nd.vendorId = ven ? ven.id : null; nd.vendorName = ven ? ven.name : d.vendorName;
+      try{
+        await db.doc('debts/'+c.id).set(nd);
+        if(docId !== c.id) await db.doc('debts/'+docId).delete();
+        const map = { ...(state.data.debtsMap||{}) }; if(d.key) map[d.key] = c.id;
+        await db.doc('settings/debtsMap').set({ map, updatedAt: nowIso() });
+        showToast('Cliente associado.');
+      }catch(e){ showToast('Não foi possível associar.'); }
+    },
+    async saveSalesTargets(){
+      const vendors = {};
+      state.data.vendors.forEach(v=>{
+        const b = numPrice(document.getElementById('stB_'+v.id)?.value), val = numPrice(document.getElementById('stV_'+v.id)?.value);
+        if(b!=null || val!=null){ vendors[v.id] = {}; if(b!=null) vendors[v.id].boxes = b; if(val!=null) vendors[v.id].value = val; }
+      });
+      try{
+        if(state.dbMode==='live') await db.doc('settings/targets').set({ vendors, updatedAt: nowIso() });
+        state.data.targets = vendors; showToast('Metas guardadas.'); renderView();
+      }catch(e){ showToast('Não foi possível guardar as metas.'); }
+    },
+    quickRepeat(clientId, containerId){
+      const box = document.getElementById(containerId); if(!box) return;
+      const last = clientOrderHistory(clientId)[0]; if(!last) return;
+      const act = activeProductNames();
+      quickClearEmptyRows(box);
+      let n = 0, skipped = 0;
+      (last.orderItems||[]).forEach(o=>{ if(!act.includes(o.product)){ skipped++; return; } if(quickAppendRow(box, { product:o.product, quantity:o.quantity, unit:o.unit })) n++; });
+      if(containerId==='nvEncomenda') App.autoSaleStatus('nv');
+      showToast(n ? `Encomenda anterior copiada (${n} produto${n===1?'':'s'}). Confirme as quantidades.${skipped?' '+skipped+' produto(s) inativo(s) ignorado(s).':''}` : 'Sem produtos novos para copiar.');
+    },
+    quickAddFav(btn, containerId){
+      const box = document.getElementById(containerId); if(!box) return;
+      quickClearEmptyRows(box);
+      const added = quickAppendRow(box, { product:btn.dataset.prod, quantity:btn.dataset.qty, unit:btn.dataset.unit });
+      if(containerId==='nvEncomenda') App.autoSaleStatus('nv');
+      showToast(added ? 'Produto adicionado. Confirme a quantidade.' : 'Esse produto já está na encomenda.');
+    },
+    noClientChange(id){ const b = document.getElementById('noQuick'); if(b) b.innerHTML = quickOrderHtml(id, 'noRows'); },
     moAddRow(containerId){
       const box = document.getElementById(containerId); if(!box) return;
       const div = document.createElement('div'); div.innerHTML = orderRowHtml().trim(); box.appendChild(div.firstChild);
