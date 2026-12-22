@@ -6961,6 +6961,15 @@ function(t){t.__bidiEngine__=t.prototype.__bidiEngine__=function(t){var r,n,i,a,
     const m = state.data.debtsMeta; if(!m) return 'Ainda não foi carregado nenhum extrato.';
     return `Extrato de ${fmtDateTime(m.uploadedAt)}${m.lastSale ? ' · vendas até ' + fmtDM(m.lastSale) + '/' + m.lastSale.slice(0,4) : ''}. Pagamentos feitos depois dessa data só aparecem no próximo carregamento.`;
   }
+  function debtListHtml(shown){
+    const q = normKey(state.debtQ||'');
+    const l = q ? shown.filter(d=>normKey(d.clientName + ' ' + (d.xlName||'')).includes(q)) : shown;
+    return `<div class="hint" style="margin:0;">${l.length} de ${shown.length} cliente(s)${q ? ' (filtro: ' + esc(state.debtQ) + ')' : ''}</div>` + (l.length ? l.map(d=>debtCardHtml(d, true, true)).join('') : `<div class="empty-state"><p>Nenhum cliente encontrado.</p></div>`);
+  }
+  function debtShownList(){
+    const fv = state.debtVendor || '';
+    return (state.data.debts||[]).slice().sort((a,b)=>b.debt-a.debt).filter(d=>!fv || d.vendorId===fv);
+  }
   function managerDebtsCardHtml(){
     const list = (state.data.debts||[]).slice().sort((a,b)=>b.debt-a.debt);
     const total = list.reduce((n,d)=>n+d.debt,0), imp = state.debtImp;
@@ -6993,7 +7002,8 @@ function(t){t.__bidiEngine__=t.prototype.__bidiEngine__=function(t){var r,n,i,a,
         : `<button class="btn btn-secondary btn-sm" style="align-self:flex-start;" onclick="App.debtAutoSuggest()">Sugerir associações automáticas</button>`}
       </div>`; })()}
       <div class="field"><label for="debtVendorSel">Vendedor</label><select id="debtVendorSel" onchange="App.debtVendor(this.value)"><option value="">Todos</option>${state.data.vendors.map(v=>`<option value="${v.id}" ${fv===v.id?'selected':''}>${esc(v.name)}</option>`).join('')}</select></div>
-      <div class="stack" style="gap:8px;">${shown.slice(0,40).map(d=>debtCardHtml(d, true, true)).join('')}${shown.length>40 ? `<div class="hint" style="margin:0;">+ ${shown.length-40} clientes (filtre por vendedor)</div>` : ''}</div>` : ''}
+      <input type="search" id="debtSearch" placeholder="Pesquisar cliente…" value="${esc(state.debtQ||'')}" oninput="App.debtSearch(this.value)" />
+      <div id="debtList" class="stack" style="gap:8px;">${debtListHtml(shown)}</div>` : ''}
     </div>`;
   }
   function viewVendorDebts(){
@@ -10406,6 +10416,7 @@ function(t){t.__bidiEngine__=t.prototype.__bidiEngine__=function(t){var r,n,i,a,
     debtCancel(){ state.debtImp = null; renderView(); },
     debtToggle(id){ state.debtOpen = state.debtOpen===id ? null : id; renderView(); },
     debtVendor(v){ state.debtVendor = v; renderView(); },
+    debtSearch(v){ state.debtQ = v; const el = document.getElementById('debtList'); if(el) el.innerHTML = debtListHtml(debtShownList()); },
     debtSelect(docId, v){ state.debtSel = { ...(state.debtSel||{}), [docId]: v }; },
     debtAutoSuggest(){ state.debtAuto = debtAutoPairs(); renderView(); },
     debtAutoCancel(){ state.debtAuto = null; renderView(); },
