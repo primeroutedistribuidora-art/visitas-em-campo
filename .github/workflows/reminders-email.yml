@@ -1,0 +1,32 @@
+name: Enviar lembretes de fim de tarde aos vendedores
+
+on:
+  schedule:
+    # segunda a sexta, 14:30 UTC = 16:30 em Maputo (UTC+2)
+    - cron: '30 14 * * 1-5'
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: 'Só mostrar nos registos, sem enviar (1 = sim)'
+        required: false
+        default: '0'
+      force:
+        description: 'Ignorar fim de semana e repetição no mesmo dia (1 = sim)'
+        required: false
+        default: '0'
+
+jobs:
+  send:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Enviar lembretes
+        env:
+          BOT_EMAIL: ${{ secrets.BOT_EMAIL }}
+          BOT_PASSWORD: ${{ secrets.BOT_PASSWORD }}
+          GMAIL_USER: ${{ secrets.GMAIL_USER }}
+          GMAIL_APP_PASSWORD: ${{ secrets.GMAIL_APP_PASSWORD }}
+          DRY_RUN: ${{ github.event.inputs.dry_run }}
+          FORCE: ${{ github.event.inputs.force }}
+        run: python3 scripts/send_reminders.py
