@@ -1235,41 +1235,42 @@ function(t){t.__bidiEngine__=t.prototype.__bidiEngine__=function(t){var r,n,i,a,
     const c = window.FIREBASE_CONFIG;
     return !!(c && c.apiKey && c.projectId && !/COLE|SEU_|YOUR_|XXXX/i.test(String(c.apiKey) + String(c.projectId)));
   }
-  function fbReportError(e){
-    const code = (e && (e.code || e.message)) || 'erro';
+  function fbReportError(e, where){
+    let code = (e && (e.code || e.message)) || 'erro';
     if(e && e.code==='permission-denied'){ try{ secOnDenied(); }catch(x){} }
+    if(where) code += ' em ' + where;   // indica a gravação/leitura que foi recusada, para se poder diagnosticar
     if(state.dbError !== code){ state.dbError = code; try{ render(); }catch(x){} }
   }
   // Escritas: esperam pela confirmação do servidor até 1,5 s; sem rede, ficam em fila no aparelho e a app continua (não bloqueia o trabalho em campo)
-  function fbWrite(fn){
+  function fbWrite(fn, where){
     let p; try{ p = fn(); }catch(e){ return Promise.reject(e); }
-    const pending = p.then(()=>undefined, e=>{ console.error('Firestore:', e); fbReportError(e); throw e; });
+    const pending = p.then(()=>{ if(where && state.dbErrorWhere===where){ state.dbErrorWhere = null; state.dbError = null; try{ render(); }catch(x){} } }, e=>{ console.error('Firestore:', where, e); if(where) state.dbErrorWhere = where; fbReportError(e, where); throw e; });
     pending.catch(()=>{});
     if(typeof navigator!=='undefined' && navigator.onLine===false) return Promise.resolve();
     return Promise.race([pending, new Promise(r=>setTimeout(r, 1500))]);
   }
   // sem rede, lê o que está guardado no aparelho em vez de falhar
   function fbGet(ref){ return ref.get().catch(e=>(e && e.code==='unavailable') ? ref.get({ source:'cache' }) : Promise.reject(e)); }
-  function fbWrapListener(cb, errCb){ return [cb, e=>{ fbReportError(e); if(errCb) errCb(e); }]; }
+  function fbWrapListener(cb, errCb, where){ return [cb, e=>{ fbReportError(e, where ? 'leitura de ' + where : ''); if(errCb) errCb(e); }]; }
   function fbQuery(q){
     return {
       where:(a,b,c)=>fbQuery(q.where(a,b,c)),
       orderBy:(a,b)=>fbQuery(q.orderBy(a,b)),
       limit:n=>fbQuery(q.limit(n)),
       get:()=>fbGet(q),
-      onSnapshot:(cb, errCb)=>q.onSnapshot(...fbWrapListener(cb, errCb)),
+      onSnapshot:(cb, errCb)=>q.onSnapshot(...fbWrapListener(cb, errCb, q.path || '')),
       doc:id=>fbDoc(id===undefined ? q.doc() : q.doc(id)),
-      add:async data=>{ const ref = q.doc(); await fbWrite(()=>ref.set(data)); return fbDoc(ref); },
+      add:async data=>{ const ref = q.doc(); await fbWrite(()=>ref.set(data), 'gravar ' + (ref.path || '')); return fbDoc(ref); },
     };
   }
   function fbDoc(d){
     return {
       id:d.id,
       get:()=>fbGet(d).catch(e=>(e && e.code==='unavailable') ? { exists:false, id:d.id, data:()=>undefined } : Promise.reject(e)),
-      set:(x,o)=>fbWrite(()=>o ? d.set(x,o) : d.set(x)),
-      update:x=>fbWrite(()=>d.update(x)),
-      delete:()=>fbWrite(()=>d.delete()),
-      onSnapshot:(cb, errCb)=>d.onSnapshot(...fbWrapListener(cb, errCb)),
+      set:(x,o)=>fbWrite(()=>o ? d.set(x,o) : d.set(x), 'gravar ' + (d.path || '')),
+      update:x=>fbWrite(()=>d.update(x), 'atualizar ' + (d.path || '')),
+      delete:()=>fbWrite(()=>d.delete(), 'apagar ' + (d.path || '')),
+      onSnapshot:(cb, errCb)=>d.onSnapshot(...fbWrapListener(cb, errCb, d.path || '')),
     };
   }
   async function initFirebaseDb(){
@@ -3681,7 +3682,7 @@ function(t){t.__bidiEngine__=t.prototype.__bidiEngine__=function(t){var r,n,i,a,
     const offlineBanner = state.dbMode==='offline'
       ? `<div class="shell" style="padding-bottom:0;"><div class="banner">${icon('warn')} Sem ligação à base de dados partilhada — a guardar apenas neste dispositivo.</div></div>`
       : (state.dbMode==='live' && state.dbError)
-        ? `<div class="shell" style="padding-bottom:0;"><div class="banner">${icon('warn')} Problema com a base de dados partilhada (${esc(state.dbError)}). ${/permission/i.test(state.dbError) ? 'Verifique as regras do Firestore.' : 'Os dados podem não estar a ser guardados.'}</div></div>`
+        ? `<div class="shell" style="padding-bottom:0;"><div class="banner">${icon('warn')} Problema com a base de dados partilhada (${esc(state.dbError)}). ${/permission/i.test(state.dbError) ? 'Atualize a página; se continuar, toque em "Trocar" e entre outra vez. Se persistir, avise o gestor (indique o texto acima).' : 'Os dados podem não estar a ser guardados.'}</div></div>`
         : '';
 
     app.innerHTML = `
