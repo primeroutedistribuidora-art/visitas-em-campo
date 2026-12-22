@@ -1768,6 +1768,11 @@ function(t){t.__bidiEngine__=t.prototype.__bidiEngine__=function(t){var r,n,i,a,
       state.data.targets = snap.exists ? (snap.data().vendors || {}) : {};
       render();
     }, ()=>{});
+    if(want('routes')) db.doc('settings/planRules').onSnapshot(snap=>{
+      state.data.planRules = snap.exists ? snap.data() : null;
+      state.planRulesLoaded = true;
+      if(state.session && state.session.role==='manager') render();
+    }, ()=>{ state.planRulesLoaded = true; });
     if(want('routes')) db.doc('settings/routes').onSnapshot(snap=>{
       state.data.routes = snap.exists ? routesFromDoc(snap.data()) : null;
       render();
@@ -2464,15 +2469,132 @@ function(t){t.__bidiEngine__=t.prototype.__bidiEngine__=function(t){var r,n,i,a,
     return best;
   }
   function orderDayIds(ids){ return orderByProximity(ids.map(clientById).filter(Boolean)).map(c=>c.id); }
+
+  /* ----- Regras da agenda (v69): capacidade real, prioridade, zona por dia, frequência por desempenho ----- */
+  const CAP_DAYS = 28, CAP_BOOST = 1.2;
+  function dayDiff(a, b){ return Math.round((new Date(a+'T12:00:00') - new Date(b+'T12:00:00'))/86400000); }
+  function dowOf(d){ return new Date(d+'T12:00:00').getDay(); }
+  function planRules(){ const r = state.data.planRules || {}; return { autoCapacity: r.autoCapacity!==false, autoAdjust: r.autoAdjust!==false, freqIgnored: r.freqIgnored || {} }; }
+  // visitas por dia: média real dos últimos 28 dias (dias com atividade) + 20%; sem dados suficientes usa a meta padrão
+  function vendorCapacity(vid){
+    const today = todayDateStr(), from = dateAdd(today, -CAP_DAYS);
+    const per = {};
+    state.data.visits.forEach(v=>{
+      if(v.vendorId!==vid) return;
+      const d = localDateStr(v.timestamp); if(d<from || d>=today || dowOf(d)===0) return;
+      (per[d] = per[d] || new Set()).add(v.clientId);
+    });
+    const counts = Object.values(per).map(x=>x.size);
+    if(counts.length < 5) return { n: PLAN_TARGET_PER_DAY, avg:null, days:counts.length, real:false };
+    const avg = counts.reduce((a,b)=>a+b,0) / counts.length;
+    return { n: Math.max(4, Math.min(PLAN_TARGET_PER_DAY, Math.ceil(avg*CAP_BOOST))), avg, days:counts.length, real:true };
+  }
+  function planPerDayFor(vid){ return planRules().autoCapacity ? vendorCapacity(vid).n : PLAN_TARGET_PER_DAY; }
+  // prioridade: seguimento pendente, dívida, compra recente, semanal em atraso
+  function planPriorityInfo(){
+    const today = todayDateStr(), from = dateAdd(today, -45);
+    const last = {};
+    state.data.visits.forEach(v=>{ const t = String(v.timestamp||''); if(!last[v.clientId] || t > String(last[v.clientId].timestamp||'')) last[v.clientId] = v; });
+    const fu = {}; Object.values(last).forEach(v=>{ if(v.status==='acompanhar' && v.followUpDate) fu[v.clientId] = v.followUpDate; });
+    const ord = new Set();
+    state.data.visits.concat(state.data.orderOnly||[]).forEach(v=>{ if((v.orderItems||[]).length && localDateStr(v.timestamp) >= from) ord.add(v.clientId); });
+    return { fu, ord, today };
+  }
+  function clientPriority(c, info, lastVisit){
+    let bonus = 0; const why = [];
+    const f = info.fu[c.id];
+    if(f){ bonus += 10; why.push('seguimento'); }
+    const d = debtOf(c.id);
+    if(d && d.debt > 0){ bonus += 4; why.push('dívida'); if(d.oldestSale && dayDiff(info.today, d.oldestSale) > 30) bonus += 3; }
+    if(info.ord.has(c.id)){ bonus += 2; why.push('compra recente'); }
+    if(c.visitFrequency==='semanal' && lastVisit && dayDiff(info.today, lastVisit) > 10){ bonus += 3; why.push('semanal em atraso'); }
+    return { bonus, why, follow: f || '' };
+  }
+  // zona por dia da semana: cada bairro (ou quadrícula GPS) fica num dia fixo; bairros grandes repartem-se por dias seguidos
+  function zoneKeyOf(c){
+    const n = normKey(c.neighborhood || ''); if(n) return 'b:' + n;
+    if(c.lat!=null && c.lng!=null) return 'g:' + Math.round(c.lat*50) + ',' + Math.round(c.lng*50);
+    return '';
+  }
+  function zonePref(clients, dates){
+    const dows = Array.from(new Set(dates.map(dowOf))).sort((a,b)=>a-b);
+    const pref = {}; if(dows.length < 2) return pref;
+    const w = c => 30 / (FREQ_DAYS[c.visitFrequency] || 30);
+    const zones = {};
+    clients.forEach(c=>{ const k = zoneKeyOf(c); if(k) (zones[k] = zones[k] || []).push(c); });
+    const zl = k => zones[k].reduce((a,c)=>a+w(c), 0);
+    const total = Object.keys(zones).reduce((a,k)=>a+zl(k), 0);
+    const target = total / dows.length;
+    const load = {}; dows.forEach(x=>{ load[x] = 0; });
+    const argmin = () => dows.slice().sort((a,b)=>load[a]-load[b] || a-b)[0];
+    Object.keys(zones).sort((a,b)=>zl(b)-zl(a) || (a<b?-1:1)).forEach(k=>{
+      let cur = argmin();
+      zones[k].slice().sort((a,b)=>(a.name||'').localeCompare(b.name||'')).forEach(c=>{
+        if(load[cur] + w(c) > target*1.15){ const n = argmin(); if(load[n] < load[cur]) cur = n; }
+        pref[c.id] = cur; load[cur] += w(c);
+      });
+    });
+    return pref;
+  }
+  function zoneSummary(pref, clients){
+    const by = {};
+    clients.forEach(c=>{ const d = pref[c.id]; if(d==null) return; const nm = (c.neighborhood||'').trim() || 'sem bairro'; by[d] = by[d] || {}; by[d][nm] = (by[d][nm]||0) + 1; });
+    const out = {};
+    Object.keys(by).forEach(d=>{ out[d] = Object.entries(by[d]).sort((a,b)=>b[1]-a[1]).slice(0,4).map(x=>x[0]).join(', '); });
+    return out;
+  }
+  // visita real (sem encomendas avulsas) mais recente do cliente
+  function lastRealVisitDate(clientId){
+    let best = '';
+    state.data.visits.forEach(v=>{ if(v.clientId===clientId){ const d = localDateStr(v.timestamp); if(d>best) best = d; } });
+    return best;
+  }
+  // sugestões de frequência pelo desempenho nos últimos 60 dias (o gestor decide)
+  const FREQ_NAME = { semanal:'Semanal', bimensal:'Bi-Mensal', mensal:'Mensal', trimestral:'Trimestral' };
+  function freqSuggestions(){
+    const today = todayDateStr(), from = dateAdd(today, -60);
+    const rules = planRules();
+    const vis = {}, ord = {};
+    state.data.visits.forEach(v=>{
+      const d = localDateStr(v.timestamp); if(d<from) return;
+      vis[v.clientId] = (vis[v.clientId]||0) + 1;
+      if((v.orderItems||[]).length) ord[v.clientId] = (ord[v.clientId]||0) + 1;
+    });
+    const out = [];
+    state.data.clients.forEach(c=>{
+      if(c.inactive===true || !c.vendorId) return;
+      const ig = rules.freqIgnored[c.id]; if(ig && ig >= today) return;
+      const f = FREQ_DAYS[c.visitFrequency] ? c.visitFrequency : '';
+      if(!f) return;
+      const nv = vis[c.id]||0, no = ord[c.id]||0;
+      let to = '', why = '';
+      if(f==='semanal' && nv>=4 && no===0){ to = 'mensal'; why = `${nv} visitas em 60 dias sem encomendas`; }
+      else if(f==='bimensal' && nv>=3 && no===0){ to = 'mensal'; why = `${nv} visitas em 60 dias sem encomendas`; }
+      else if(f==='mensal' && no>=2){ to = 'bimensal'; why = `${no} encomendas em 60 dias`; }
+      else if(f==='bimensal' && no>=4){ to = 'semanal'; why = `${no} encomendas em 60 dias`; }
+      if(to) out.push({ id:c.id, name:c.name, vendorId:c.vendorId, from:f, to, why });
+    });
+    return out.sort((a,b)=>a.vendorId<b.vendorId?-1:a.vendorId>b.vendorId?1:a.name.localeCompare(b.name));
+  }
+  async function savePlanRules(patch){
+    const cur = state.data.planRules || {};
+    const next = { ...cur, ...patch, updatedAt: nowIso() };
+    if(state.dbMode==='live'){ await db.doc('settings/planRules').set(next, { merge:true }); }
+    state.data.planRules = next;
+    if(state.dbMode==='offline') saveOfflineStore();
+  }
   // devolve { days:{data:[clientId]}, unscheduled:[clientId], noFreq:n, noCoords:n, capacityNeeded:n }
   function generatePlanDays(vendorId, month, perDay, sat){
     const days = planWorkingDays(month, sat);
-    const out = { days:{}, unscheduled:[], noFreq:0, noCoords:0, total:0 };
+    const out = { days:{}, unscheduled:[], noFreq:0, noCoords:0, total:0, prio:{} };
     if(!days.length) return out;
     days.forEach(d=>{ out.days[d] = []; });
     const clients = portfolioOf(vendorId);
     const occ = [];
     const lastDay = days[days.length-1];
+    const pinfo = planPriorityInfo();
+    const pref = zonePref(clients, days);
+    out.zones = zoneSummary(pref, clients);
     // clientes sem visita registada (mensais, bimensais, trimestrais): em vez de todos começarem no 1.º dia, o 1.º alvo reparte-se
     // uniformemente pelo mês (bimensal: pela 1.ª metade, porque a 2.ª visita vem 15 dias depois), agrupando por bairro
     const spreadT = {};
@@ -2495,12 +2617,20 @@ function(t){t.__bidiEngine__=t.prototype.__bidiEngine__=function(t){var r,n,i,a,
       const last = lastVisitDateOf(c.id);
       let t = last ? dateAdd(last, interval) : (spreadT[c.id] || days[0]);
       const wait = last ? Math.round((new Date(days[0]+'T12:00:00') - new Date(last+'T12:00:00'))/86400000) : 9999;
+      const pr = clientPriority(c, pinfo, lastRealVisitDate(c.id));
+      if(pr.follow){ const f = pr.follow < days[0] ? days[0] : pr.follow; if(f < t) t = f; }
       if(t < days[0]) t = days[0];
+      if(pr.why.length) out.prio[c.id] = pr.why;
       let k = 0;
-      while(t <= lastDay){ occ.push({ c, target:t, interval, wait: k===0 ? wait : 0 }); t = dateAdd(t, interval); k++; }
+      while(t <= lastDay){
+        let eff = t;
+        if(k===0 && pr.bonus){ eff = dateAdd(t, -pr.bonus); if(eff < days[0]) eff = days[0]; }
+        occ.push({ c, target:t, eff, pri: k===0 ? pr.bonus : 0, interval, wait: k===0 ? wait : 0 });
+        t = dateAdd(t, interval); k++;
+      }
     });
     out.total = occ.length;
-    occ.sort((a,b)=> a.target<b.target ? -1 : a.target>b.target ? 1 : b.wait-a.wait || a.c.name.localeCompare(b.c.name));
+    occ.sort((a,b)=> a.eff<b.eff ? -1 : a.eff>b.eff ? 1 : b.pri-a.pri || b.wait-a.wait || a.c.name.localeCompare(b.c.name));
     const assigned = {}; // clientId -> [datas]
     const idxOf = t => { const i = days.findIndex(d=>d>=t); return i<0 ? days.length-1 : i; };
     // Quota por dia: reparte as visitas do mês de forma uniforme por TODOS os dias úteis (as segundas pesam menos),
@@ -2517,7 +2647,7 @@ function(t){t.__bidiEngine__=t.prototype.__bidiEngine__=function(t){var r,n,i,a,
       });
     }
     occ.forEach(o=>{
-      const start = idxOf(o.target);
+      const start = idxOf(o.eff);
       const slack = o.interval>=30 ? 6 : o.interval>=15 ? 3 : 2;
       const minGap = Math.floor(o.interval*0.5);
       const mine = assigned[o.c.id] = assigned[o.c.id] || [];
@@ -2529,7 +2659,8 @@ function(t){t.__bidiEngine__=t.prototype.__bidiEngine__=function(t){var r,n,i,a,
           if(list.length >= (strict ? quota[d] : dayCap(d, perDay) + extra)) continue;
           if(mine.some(x=>Math.abs((new Date(x+'T12:00:00')-new Date(d+'T12:00:00'))/86400000) < minGap || weekOf(x)===weekOf(d))) continue;
           const km = minKmToDay(o.c, list);
-          const score = (i-start) + (list.length ? (km==null ? 1 : Math.min(km,30)*0.25) : 1);
+          const zp = (pref[o.c.id]!=null && pref[o.c.id]!==dowOf(d)) ? 4 : 0;
+          const score = (i-start) + zp + (list.length ? (km==null ? 1 : Math.min(km,30)*0.25) : 1);
           if(!best || score < best.score) best = { d, score };
         }
       };
@@ -2551,6 +2682,7 @@ function(t){t.__bidiEngine__=t.prototype.__bidiEngine__=function(t){var r,n,i,a,
     const dates = Object.keys(days).sort();
     const reinforced = [];
     const weeks = {};
+    const pref = zonePref(portfolioOf(vendorId), dates);
     dates.forEach(d=>{ (weeks[weekOf(d)] = weeks[weekOf(d)] || []).push(d); });
     // 1) re-alocar dentro da semana: dos dias mais cheios para os mais vazios (diferença máxima de 1)
     Object.values(weeks).forEach(ds=>{
@@ -2561,7 +2693,7 @@ function(t){t.__bidiEngine__=t.prototype.__bidiEngine__=function(t){var r,n,i,a,
         // escolhe o cliente do dia cheio mais perto (GPS) dos clientes do dia vazio
         const cur = days[lo];
         let pick = days[hi][days[hi].length-1], bestKm = Infinity;
-        days[hi].forEach(id=>{ const c = clientById(id); const km = c ? minKmToDay(c, cur) : null; const k = km==null ? 50 : km; if(k < bestKm){ bestKm = k; pick = id; } });
+        days[hi].forEach(id=>{ const c = clientById(id); const km = c ? minKmToDay(c, cur) : null; let k = km==null ? 50 : km; if(pref[id]!=null && pref[id]===dowOf(lo)) k -= 100; if(k < bestKm){ bestKm = k; pick = id; } });
         days[hi] = days[hi].filter(x=>x!==pick); days[lo] = cur.concat([pick]);
         if(!reinforced.includes(lo)) reinforced.push(lo);
       }
@@ -2584,8 +2716,8 @@ function(t){t.__bidiEngine__=t.prototype.__bidiEngine__=function(t){var r,n,i,a,
           const cands = pool.filter(c=>!inWeek.has(c.id)).map(c=>{
             const km = minKmToDay(c, days[d]);
             const lp = [lastVisitDateOf(c.id), ...dates.filter(x=>x<d && (days[x]||[]).includes(c.id))].sort().pop() || '';
-            return { c, k:klass(c), n:cnt[c.id]||0, b: km==null ? 6 : Math.min(5, Math.floor(km/6)), last: lp };
-          }).sort((a,b)=> a.k-b.k || a.n-b.n || a.b-b.b || (a.last<b.last ? -1 : a.last>b.last ? 1 : 0) || a.c.name.localeCompare(b.c.name));
+            return { c, k:klass(c), n:cnt[c.id]||0, z:(pref[c.id]!=null && pref[c.id]!==dowOf(d)) ? 1 : 0, b: km==null ? 6 : Math.min(5, Math.floor(km/6)), last: lp };
+          }).sort((a,b)=> a.k-b.k || a.z-b.z || a.n-b.n || a.b-b.b || (a.last<b.last ? -1 : a.last>b.last ? 1 : 0) || a.c.name.localeCompare(b.c.name));
           if(!cands.length) return;
           const c = cands[0].c;
           days[d] = days[d].concat([c.id]); cnt[c.id] = (cnt[c.id]||0)+1; changed = true;
@@ -2615,7 +2747,7 @@ function(t){t.__bidiEngine__=t.prototype.__bidiEngine__=function(t){var r,n,i,a,
     const extra = useRoute ? { source:'route', routeFile:(state.data.routes && state.data.routes.fileName) || '', routeMissing: res.missing } : { source:'auto' };
     if(o.auto) extra.auto = true;
     const saved = await savePlan({ id: planId(vid, month), vendorId: vid, month, status:'draft', days: res.days, unscheduled: res.unscheduled, carried: [], perDay: useRoute ? Math.max(o.perDay, longest) : o.perDay, sat: !!o.sat, portfolio: portfolioOf(vid).map(c=>c.id),
-      generatedAt: nowIso(), confirmedAt: null, prevConfirmedAt: old ? (old.confirmedAt || old.prevConfirmedAt || null) : null, filled: res.filled, dedup: res.dedup||0, ...extra });
+      generatedAt: nowIso(), confirmedAt: null, prevConfirmedAt: old ? (old.confirmedAt || old.prevConfirmedAt || null) : null, filled: res.filled, dedup: res.dedup||0, prio: res.prio || {}, zones: res.zones || {}, ...extra });
     return { saved, res };
   }
   // No início de cada mês (primeiro acesso do gestor; a partir do dia 26 já prepara o mês seguinte) gera a proposta de todos os vendedores com carteira
@@ -2638,7 +2770,7 @@ function(t){t.__bidiEngine__=t.prototype.__bidiEngine__=function(t){var r,n,i,a,
         for(const [vid, m, key] of todo){
           state.autoPlanTried[key] = 1;
           if(planOf(vid, m)) continue;
-          const r = await buildAndSavePlan(vid, m, { perDay: PLAN_TARGET_PER_DAY, sat: false, auto: true });
+          const r = await buildAndSavePlan(vid, m, { perDay: planPerDayFor(vid), sat: false, auto: true });
           if(r) n++;
         }
       }catch(e){}
@@ -2865,10 +2997,18 @@ function(t){t.__bidiEngine__=t.prototype.__bidiEngine__=function(t){var r,n,i,a,
   function planVisited(vendorId, clientId, fromDate){
     return state.data.visits.some(v=>v.vendorId===vendorId && v.clientId===clientId && localDateStr(v.timestamp) >= fromDate);
   }
+  // visita que cumpre o dia planeado: no dia ou depois, ou até meio intervalo antes (visita fora da agenda, depois de o plano ser gerado)
+  function planVisitedP(plan, clientId, date){
+    const c = clientById(clientId);
+    const gap = Math.floor((FREQ_DAYS[c && c.visitFrequency] || 30) / 2);
+    const gen = plan.generatedAt ? localDateStr(plan.generatedAt) : '';
+    let lo = dateAdd(date, -gap); if(gen && lo < gen) lo = gen; if(lo > date) lo = date;
+    return planVisited(plan.vendorId, clientId, lo);
+  }
   // reajuste diário: clientes planeados em dias passados e não visitados voltam para os próximos dias com vaga
   function planAdjustment(plan){
     const today = todayDateStr();
-    const res = { moves:[], removes:[], adds:[], unplaced:[] };
+    const res = { moves:[], removes:[], adds:[], unplaced:[], resched:[] };
     if(!plan || !plan.confirmedAt) return res;
     const carried = new Set(plan.carried||[]);
     const port = new Set(portfolioOf(plan.vendorId).map(c=>c.id));
@@ -2876,13 +3016,16 @@ function(t){t.__bidiEngine__=t.prototype.__bidiEngine__=function(t){var r,n,i,a,
     const future = dates.filter(d=>d>=today);
     const load = {}; future.forEach(d=>{ load[d] = (plan.days[d]||[]).slice(); });
     const planned = new Set(); dates.forEach(d=>(plan.days[d]||[]).forEach(id=>planned.add(id)));
-    const place = (cid)=>{
+    const pref = zonePref(portfolioOf(plan.vendorId), dates);
+    const place = (cid, notBefore)=>{
       const c = clientById(cid);
       let best = null;
       future.forEach((d,i)=>{
+        if(notBefore && d < notBefore) return;
         if(load[d].length >= dayCap(d, plan.perDay||8) || load[d].includes(cid) || clientInWeek(load, d, cid)) return;
         const km = c ? minKmToDay(c, load[d]) : null;
-        const score = i + (load[d].length ? (km==null ? 1 : Math.min(km,30)*0.25) : 1);
+        const zp = (pref[cid]!=null && pref[cid]!==dowOf(d)) ? 2.5 : 0;
+        const score = i + zp + (load[d].length ? (km==null ? 1 : Math.min(km,30)*0.25) : 1);
         if(!best || score < best.score) best = { d, score };
       });
       if(best) load[best.d].push(cid);
@@ -2893,7 +3036,7 @@ function(t){t.__bidiEngine__=t.prototype.__bidiEngine__=function(t){var r,n,i,a,
       (plan.days[d]||[]).forEach(cid=>{
         const key = cid + '|' + d;
         if(carried.has(key) || !port.has(cid)) return;
-        if(planVisited(plan.vendorId, cid, d)){ return; }
+        if(planVisitedP(plan, cid, d)){ return; }
         (missedBy[cid] = missedBy[cid] || { cid, from:d, keys:[] }).keys.push(key);
       });
     });
@@ -2905,6 +3048,19 @@ function(t){t.__bidiEngine__=t.prototype.__bidiEngine__=function(t){var r,n,i,a,
       if(to) res.moves.push({ cid:m.cid, from:m.from, to, keys:m.keys }); else res.unplaced.push({ cid:m.cid, from:m.from, keys:m.keys });
     });
     future.forEach(d=>(plan.days[d]||[]).forEach(cid=>{ if(!port.has(cid)) res.removes.push({ cid, date:d }); }));
+    // visitados fora da agenda: a visita futura planeada deixa de ser precisa e passa para última visita + intervalo
+    const gen = plan.generatedAt ? localDateStr(plan.generatedAt) : '';
+    future.filter(d=>d>today).forEach(d=>{
+      (plan.days[d]||[]).forEach(cid=>{
+        if(!port.has(cid)) return;
+        const c = clientById(cid); const iv = FREQ_DAYS[c && c.visitFrequency] || 30;
+        const lv = lastRealVisitDate(cid);
+        if(!lv || (gen && lv < gen) || lv > today) return;
+        if(dayDiff(d, lv) >= Math.floor(iv/2)) return;
+        load[d] = load[d].filter(x=>x!==cid);
+        res.resched.push({ cid, from:d, to: place(cid, dateAdd(lv, iv)), visited: lv });
+      });
+    });
     const unsched = new Set(plan.unscheduled||[]);
     const known = new Set(plan.portfolio||[]);
     portfolioOf(plan.vendorId).forEach(c=>{
@@ -2914,13 +3070,55 @@ function(t){t.__bidiEngine__=t.prototype.__bidiEngine__=function(t){var r,n,i,a,
     });
     return res;
   }
-  function planAdjustmentEmpty(a){ return !a.moves.some(m=>m.to) && !a.removes.length && !a.adds.length && !a.unplaced.length && !a.moves.length; }
+  function planAdjustmentEmpty(a){ return !a.moves.some(m=>m.to) && !a.removes.length && !a.adds.length && !a.unplaced.length && !a.moves.length && !(a.resched||[]).length; }
+  // aplica o reajuste ao plano confirmado e reescreve as agendas; auto=true quando corre sozinho
+  async function applyPlanAdjustment(plan, adj, auto){
+    const days = Object.fromEntries(Object.entries(plan.days).map(([d,l])=>[d, l.slice()]));
+    const carried = (plan.carried||[]).slice(), unsched = (plan.unscheduled||[]).slice();
+    adj.moves.forEach(m=>{ carried.push(...m.keys); if(m.to) days[m.to] = planOrderIds(plan, [...(days[m.to]||[]), m.cid]); });
+    adj.removes.forEach(r=>{ days[r.date] = (days[r.date]||[]).filter(x=>x!==r.cid); });
+    adj.adds.forEach(a=>{ days[a.to] = planOrderIds(plan, [...(days[a.to]||[]), a.cid]); });
+    (adj.resched||[]).forEach(r=>{ days[r.from] = (days[r.from]||[]).filter(x=>x!==r.cid); if(r.to) days[r.to] = planOrderIds(plan, [...(days[r.to]||[]), r.cid]); });
+    adj.unplaced.forEach(u=>{ carried.push(...u.keys); if(!unsched.includes(u.cid)) unsched.push(u.cid); });
+    const changes = adj.moves.filter(m=>m.to).length + adj.removes.length + adj.adds.length + (adj.resched||[]).length;
+    const extra = auto ? { lastAuto: { at: nowIso(), changes, unplaced: adj.unplaced.length } } : {};
+    const saved = await savePlan({ ...plan, days, carried, unscheduled: unsched, portfolio: portfolioOf(plan.vendorId).map(c=>c.id), status:'confirmed', confirmedAt: nowIso(), ...extra });
+    return await writePlanAgendas(saved);
+  }
+  // reajuste automático diário: corre quando o gestor abre a app (no máx. de 20 em 20 minutos por plano)
+  function maybeAutoAdjust(){
+    if(state.autoAdjBusy || !state.session || state.session.role!=='manager' || !state.ready) return;
+    if(state.dbMode==='live' && !(state.plansLoaded && state.clientsLoaded && state.visitsLoaded && state.vendorsLoaded)) return;
+    if(state.dbMode==='live' && !state.planRulesLoaded) return;
+    if(!planRules().autoAdjust) return;
+    const cur = monthNow();
+    const now = Date.now();
+    state.autoAdjAt = state.autoAdjAt || {};
+    const todo = (state.data.plans||[]).filter(p=>p.status==='confirmed' && p.confirmedAt && p.month>=cur && !(state.autoAdjAt[p.id] && now - state.autoAdjAt[p.id] < 20*60000));
+    if(!todo.length) return;
+    todo.forEach(p=>{ state.autoAdjAt[p.id] = now; });
+    state.autoAdjBusy = true;
+    (async ()=>{
+      let n = 0, names = [];
+      try{
+        for(const p0 of todo){
+          const p = planOf(p0.vendorId, p0.month); if(!p || p.status!=='confirmed') continue;
+          const adj = planAdjustment(p);
+          if(planAdjustmentEmpty(adj)) continue;
+          await applyPlanAdjustment(p, adj, true);
+          n++; const v = vendorById(p.vendorId); if(v) names.push(v.name);
+        }
+      }catch(e){}
+      state.autoAdjBusy = false;
+      if(n){ showToast('Agenda reajustada automaticamente: ' + names.join(', ') + '.'); renderView(); }
+    })();
+  }
   function planProgress(plan){
     const today = todayDateStr(); const carried = new Set(plan.carried||[]);
     let planned = 0, done = 0;
     Object.keys(plan.days).forEach(d=>{ if(d>today) return; (plan.days[d]||[]).forEach(cid=>{
       if(carried.has(cid+'|'+d)) return;
-      planned++; if(planVisited(plan.vendorId, cid, d)) done++;
+      planned++; if(planVisitedP(plan, cid, d)) done++;
     }); });
     return { planned, done };
   }
@@ -2943,7 +3141,7 @@ function(t){t.__bidiEngine__=t.prototype.__bidiEngine__=function(t){var r,n,i,a,
     const routeRows = vid ? routeRowsOf(vid) : [];
     const hasRoute = routeRows.length > 0;
     const src = hasRoute ? (state.planSource==='auto' ? 'auto' : 'route') : 'auto';
-    const adjHasWork = adj && (adj.moves.length || adj.removes.length || adj.adds.length || adj.unplaced.length);
+    const adjHasWork = adj && (adj.moves.length || adj.removes.length || adj.adds.length || adj.unplaced.length || adj.resched.length);
     const statusChip = !plan ? '' : plan.status==='confirmed'
       ? `<span class="chip status-good">Confirmado em ${esc(fmtDateOnly(localDateStr(plan.confirmedAt)))}</span>`
       : `<span class="chip status-warn">${plan.confirmedAt ? 'Alterações por confirmar' : 'Proposta por confirmar'}</span>`;
@@ -2953,6 +3151,7 @@ function(t){t.__bidiEngine__=t.prototype.__bidiEngine__=function(t){var r,n,i,a,
         ${agendaTabsHtml()}
         <p class="hint">O sistema propõe, para o mês, as visitas de cada vendedor com base na <b>carteira de clientes</b> e na frequência de visita de cada cliente (os mais atrasados primeiro e o percurso por proximidade). Nada chega à agenda do vendedor até o gestor <b>confirmar</b>. Depois de confirmado, os clientes não visitados são propostos de novo para os dias seguintes, e o gestor confirma esse reajuste.</p>
         ${routeCardHtml()}
+        ${planRulesCardHtml()}
         <div class="card stack" style="gap:10px;">
           <div class="row-wrap" style="gap:10px; align-items:flex-end;">
             <div class="field" style="flex:1; min-width:150px;">
@@ -2971,7 +3170,7 @@ function(t){t.__bidiEngine__=t.prototype.__bidiEngine__=function(t){var r,n,i,a,
             <div class="field" style="flex:1; min-width:140px;">
               <label for="planPerDay">Visitas por dia (meta)</label>
               <input type="number" id="planPerDay" min="1" max="40" value="${state.planPerDay}" oninput="App.planSet('perDay', this.value)" />
-              <small class="hint" style="margin:2px 0 0;">Meta de ${PLAN_TARGET_PER_DAY} por dia: se faltar, completa com clientes bi-mensais e mensais.</small>
+              <small class="hint" style="margin:2px 0 0;">${(()=>{ if(vid && planRules().autoCapacity){ const cp = vendorCapacity(vid); return cp.real ? `Sugestão pela capacidade real: <b>${cp.n}</b> por dia (média de ${cp.avg.toFixed(1).replace('.',',')} visitas nos últimos ${cp.days} dias com atividade, +20%).` : `Sem dados suficientes deste vendedor: meta padrão de ${PLAN_TARGET_PER_DAY} por dia.`; } return `Meta de ${PLAN_TARGET_PER_DAY} por dia: se faltar, completa com clientes bi-mensais e mensais.`; })()}</small>
             </div>
             <label class="check-row" style="flex:1; min-width:140px;"><input type="checkbox" id="planSat" ${state.planSat?'checked':''} onchange="App.planSet('sat', this.checked)" /> Incluir sábados</label>
           </div>
@@ -3002,6 +3201,8 @@ function(t){t.__bidiEngine__=t.prototype.__bidiEngine__=function(t){var r,n,i,a,
           <div class="hint" style="margin:0;">${plan.source==='route' ? `Origem: <b>rota do Excel</b>${plan.routeFile ? ' (' + esc(plan.routeFile) + ')' : ''}. ` : ''}${dates.reduce((a,d)=>a+(plan.days[d]||[]).length,0)} visita(s) em ${dates.length} dia(s) úteis${plan.source==='route' ? '' : `, meta de ${plan.perDay} por dia`}${plan.sat?', com sábados':''}.${prog && prog.planned ? ` Cumprido até hoje: ${prog.done} de ${prog.planned} (${Math.round(prog.done/prog.planned*100)}%).` : ''}</div>
           ${plan.auto && plan.status!=='confirmed' ? `<div class="hint" style="margin:0;">Proposta gerada automaticamente em ${esc(fmtDateOnly(localDateStr(plan.generatedAt)))} (início do mês), com base na frequência, no GPS e na meta de ${plan.perDay} visitas por dia. O gestor valida antes de chegar ao vendedor.</div>` : ''}
           ${plan.source!=='route' && planShortfall(plan)>0 ? `<div class="hint" style="margin:0; color:var(--status-warn-fg);">Faltam ${planShortfall(plan)} visita(s) para chegar às ${plan.perDay} por dia: a carteira (${portAll.length} cliente(s)) é pequena para o mês. Atribua mais clientes a este vendedor ou acrescente à mão.</div>` : ''}
+          ${plan.zones && Object.keys(plan.zones).length ? `<div class="hint" style="margin:0;"><b>Zonas por dia:</b> ${Object.keys(plan.zones).sort((a,b)=>((+a||7)-(+b||7))).map(k=>`${esc(WD_ABBR[+k])}: ${esc(plan.zones[k])}`).join(' · ')}.</div>` : ''}
+          ${plan.lastAuto ? `<div class="hint" style="margin:0;">Último reajuste automático: ${esc(fmtDateOnly(localDateStr(plan.lastAuto.at)))} (${plan.lastAuto.changes} alteração(ões)${plan.lastAuto.unplaced ? `, ${plan.lastAuto.unplaced} sem vaga` : ''}).</div>` : ''}
           ${plan.dedup ? `<div class="hint" style="margin:0;">${plan.dedup} repetição(ões) retirada(s): cada cliente é visitado no máximo uma vez por semana.</div>` : ''}
           ${(plan.filled||[]).length ? `<div class="hint" style="margin:0;">${plan.filled.length} dia(s) foram reforçados/re-alocados com clientes bi-mensais e mensais (marcados "reforço") para completar a meta diária.</div>` : ''}
           ${dates.filter(d=>!(plan.days[d]||[]).length).length ? `<div class="hint" style="color:var(--status-warn-fg);">Sem visitas em: ${esc(dates.filter(d=>!(plan.days[d]||[]).length).slice(0,8).map(dayLabelPlan).join(', '))}. Acrescente clientes à carteira ou aos dias.</div>` : ''}
@@ -3015,6 +3216,7 @@ function(t){t.__bidiEngine__=t.prototype.__bidiEngine__=function(t){var r,n,i,a,
           <div class="section-title" style="margin:0;">Reajuste sugerido para hoje</div>
           ${adj.moves.filter(m=>m.to).length ? `<div class="hint" style="margin:0;">Não visitados, reagendados:</div>${adj.moves.filter(m=>m.to).map(m=>`<div class="client-addr">• ${esc(cName(m.cid))} — era ${esc(dayLabelPlan(m.from))}, passa para ${esc(dayLabelPlan(m.to))}</div>`).join('')}` : ''}
           ${adj.moves.filter(m=>!m.to).length ? `<div class="hint" style="margin:0;">${adj.moves.filter(m=>!m.to).length} não visitado(s) já têm nova visita planeada nos próximos 7 dias (não é preciso mover).</div>` : ''}
+          ${adj.resched.length ? `<div class="hint" style="margin:0;">Visitados fora da agenda (a visita planeada passa para a data seguinte):</div>${adj.resched.map(r=>`<div class="client-addr">• ${esc(cName(r.cid))} — visitado em ${esc(fmtDateOnly(r.visited).slice(0,5))}; ${esc(dayLabelPlan(r.from))} → ${r.to ? esc(dayLabelPlan(r.to)) : 'só no próximo mês'}</div>`).join('')}` : ''}
           ${adj.adds.length ? `<div class="hint" style="margin:0;">Novos na carteira:</div>${adj.adds.map(a=>`<div class="client-addr">• ${esc(cName(a.cid))} — ${esc(dayLabelPlan(a.to))}</div>`).join('')}` : ''}
           ${adj.removes.length ? `<div class="hint" style="margin:0;">Saíram da carteira (serão retirados):</div>${adj.removes.map(a=>`<div class="client-addr">• ${esc(cName(a.cid))} — ${esc(dayLabelPlan(a.date))}</div>`).join('')}` : ''}
           ${adj.unplaced.length ? `<div class="hint" style="color:var(--status-warn-fg); margin:0;">${adj.unplaced.length} sem vaga nos dias que restam: ${esc(adj.unplaced.map(a=>cName(a.cid)).slice(0,6).join(', '))}${adj.unplaced.length>6?'…':''}</div>` : ''}
@@ -3036,11 +3238,12 @@ function(t){t.__bidiEngine__=t.prototype.__bidiEngine__=function(t){var r,n,i,a,
               ${open ? `
               <div class="stack" style="gap:6px;">
                 ${ids.length ? ids.map((cid,k)=>{
-                  const c = clientById(cid); const visited = past && planVisited(plan.vendorId, cid, d);
+                  const c = clientById(cid); const visited = past && planVisitedP(plan, cid, d);
                   return `<div class="client-card" style="flex-wrap:wrap; padding:8px 10px;">
                     <div style="min-width:0; flex:1 1 150px;">
                       <div class="client-name">${k+1}. ${esc(cName(cid))}</div>
                       <div class="client-addr">${c ? esc(clientLocationText(c)) : ''}${c && FREQ_META[c.visitFrequency] ? ' · ' + esc(FREQ_META[c.visitFrequency]) : ''}</div>
+                      ${(plan.prio||{})[cid] ? (plan.prio[cid]).map(w=>`<span class="chip status-warn">${esc(w)}</span>`).join(' ') : ''}
                       ${past ? (visited ? '<span class="chip status-good">visitado</span>' : '<span class="chip status-warn">não visitado</span>') : ''}
                     </div>
                     ${past ? '' : `<div class="row-wrap" style="gap:6px;">
@@ -3065,6 +3268,40 @@ function(t){t.__bidiEngine__=t.prototype.__bidiEngine__=function(t){var r,n,i,a,
         </div>` : ''}`}
       </div>`;
   }
+
+  function planRulesCardHtml(){
+    const r = planRules();
+    const vs = state.data.vendors || [];
+    const sugg = freqSuggestions();
+    const vName = id => { const v = vendorById(id); return v ? v.name : ''; };
+    const shown = sugg.slice(0, 30);
+    return `
+      <details class="card stack" style="gap:8px;" ${state.planRulesOpen?'open':''} ontoggle="state_planRulesOpen(this.open)">
+        <summary class="section-title" style="margin:0; cursor:pointer;">Regras da agenda</summary>
+        <div class="stack" style="gap:8px; margin-top:8px;">
+          <label class="check-row"><input type="checkbox" ${r.autoCapacity?'checked':''} onchange="App.planRulesToggle('autoCapacity')" /> <span>Meta de visitas por dia pela <b>capacidade real</b> de cada vendedor (média dos últimos 28 dias +20%)</span></label>
+          <label class="check-row"><input type="checkbox" ${r.autoAdjust?'checked':''} onchange="App.planRulesToggle('autoAdjust')" /> <span><b>Reajuste automático</b> do plano confirmado (corre quando o gestor abre a app)</span></label>
+          <div class="hint" style="margin:0;">Capacidade atual: ${vs.map(v=>{ const cp = vendorCapacity(v.id); return `${esc(v.name)} ${cp.n}/dia${cp.real ? '' : ' (padrão)'}`; }).join(' · ') || '—'}.</div>
+          <div class="hint" style="margin:0;">Prioridade na proposta: seguimentos pendentes, dívidas, compras recentes e semanais em atraso. Cada bairro fica num dia fixo da semana. Visitas fora da agenda passam a contar e a visita planeada seguinte é adiada.</div>
+          <div class="section-title" style="margin:6px 0 0;">Sugestões de frequência (${sugg.length})</div>
+          ${!sugg.length ? `<div class="hint" style="margin:0;">Sem sugestões: ainda não há clientes com visitas sem encomendas ou com muitas encomendas nos últimos 60 dias.</div>` : `
+          <div class="hint" style="margin:0;">Pelo desempenho dos últimos 60 dias. Só muda quando o gestor aplicar; as propostas já geradas não mudam até gerar de novo.</div>
+          ${shown.map(x=>`<div class="client-card" style="flex-wrap:wrap; padding:8px 10px;">
+            <div style="min-width:0; flex:1 1 170px;">
+              <div class="client-name">${esc(x.name)}</div>
+              <div class="client-addr">${esc(vName(x.vendorId))} · ${esc(FREQ_NAME[x.from])} → <b>${esc(FREQ_NAME[x.to])}</b> · ${esc(x.why)}</div>
+            </div>
+            <div class="row-wrap" style="gap:6px;">
+              <button class="btn btn-secondary btn-sm" onclick="App.freqApply('${esc(x.id)}','${x.to}')">Aplicar</button>
+              <button class="btn btn-ghost btn-sm" onclick="App.freqIgnore('${esc(x.id)}')">Ignorar</button>
+            </div>
+          </div>`).join('')}
+          ${sugg.length>shown.length ? `<div class="hint" style="margin:0;">… e mais ${sugg.length-shown.length}.</div>` : ''}
+          <div class="row-wrap"><button class="btn btn-primary btn-sm" onclick="App.freqApplyAll()">Aplicar todas (${sugg.length})</button></div>`}
+        </div>
+      </details>`;
+  }
+  window.state_planRulesOpen = function(o){ state.planRulesOpen = !!o; };
   function routeCardHtml(){
     const ri = state.routeImport, r = state.data.routes;
     if(ri){
@@ -3705,6 +3942,7 @@ function(t){t.__bidiEngine__=t.prototype.__bidiEngine__=function(t){var r,n,i,a,
       return;
     }
     setTimeout(maybeAutoPlans, 0);
+    setTimeout(maybeAutoAdjust, 0);
     if(state.session.role==='supplier' && state.suppliersLoaded && !supplierById(state.session.supplierId)){
       // acesso removido pelo gestor
       state.session = null; try{ localStorage.removeItem('visitasEmCampo.session'); }catch(e){}
@@ -6624,7 +6862,7 @@ function(t){t.__bidiEngine__=t.prototype.__bidiEngine__=function(t){var r,n,i,a,
   }
 
   /* ============ GESTOR: CONTROLO (alertas, metas de vendas, estado da ligação) ============ */
-  const APP_VERSION = 'v68';
+  const APP_VERSION = 'v69';
   function weekdaysBetween(fromStr, toStr){   // dias úteis (seg-sáb) estritamente entre duas datas (exclui ambas)
     let n = 0, d = dateAdd(fromStr, 1);
     while(d < toStr){ const dow = new Date(d + 'T12:00:00').getDay(); if(dow!==0) n++; d = dateAdd(d, 1); }
@@ -9066,7 +9304,7 @@ function(t){t.__bidiEngine__=t.prototype.__bidiEngine__=function(t){var r,n,i,a,
     },
     mgrSetAgendaTab(t){ state.mgrAgendaTab = t==='plan' ? 'plan' : 'day'; renderView(); if(t!=='plan'){ const m = state.mgrAgenda; loadMgrAgenda(m.vendorId, m.date || todayDateStr()); } },
     planSet(which, val){
-      if(which==='vendor'){ state.planVendorId = val || ''; state.planOpenDay = null; renderView(); }
+      if(which==='vendor'){ state.planVendorId = val || ''; state.planOpenDay = null; if(val && planRules().autoCapacity) state.planPerDay = planPerDayFor(val); renderView(); }
       else if(which==='month'){ state.planMonth = val || monthNow(); state.planOpenDay = null; renderView(); }
       else if(which==='perDay'){ const n = Math.max(1, Math.min(40, parseInt(val,10) || PLAN_TARGET_PER_DAY)); state.planPerDay = n; }
       else if(which==='sat'){ state.planSat = !!val; }
@@ -9152,19 +9390,44 @@ function(t){t.__bidiEngine__=t.prototype.__bidiEngine__=function(t){var r,n,i,a,
       }catch(e){ showToast('Erro ao confirmar o plano.'); }
       state.planBusy = false; renderView();
     },
+    async planRulesToggle(key){
+      const r = planRules(); if(key!=='autoCapacity' && key!=='autoAdjust') return;
+      try{ await savePlanRules({ [key]: !r[key] }); showToast(r[key] ? 'Desligado.' : 'Ligado.'); }catch(e){ showToast('Erro ao guardar.'); }
+      renderView();
+    },
+    async freqApply(cid, to){
+      if(!FREQ_DAYS[to]) return;
+      try{
+        if(state.dbMode==='live') await db.collection('clients').doc(cid).update({ visitFrequency: to });
+        const c = clientById(cid); if(c) c.visitFrequency = to;
+        if(state.dbMode==='offline') saveOfflineStore();
+        showToast('Frequência alterada.');
+      }catch(e){ showToast('Erro ao alterar a frequência.'); }
+      renderView();
+    },
+    async freqApplyAll(){
+      const list = freqSuggestions(); if(!list.length) return;
+      let n = 0;
+      for(const x of list){
+        try{
+          if(state.dbMode==='live') await db.collection('clients').doc(x.id).update({ visitFrequency: x.to });
+          const c = clientById(x.id); if(c) c.visitFrequency = x.to; n++;
+        }catch(e){}
+      }
+      if(state.dbMode==='offline') saveOfflineStore();
+      showToast(n + ' frequência(s) alterada(s).'); renderView();
+    },
+    async freqIgnore(cid){
+      const r = planRules(); const fi = { ...r.freqIgnored, [cid]: dateAdd(todayDateStr(), 60) };
+      try{ await savePlanRules({ freqIgnored: fi }); }catch(e){ showToast('Erro ao guardar.'); }
+      renderView();
+    },
     async planApplyAdjust(){
       const plan = planOf(state.planVendorId, state.planMonth || monthNow()); if(!plan || state.planBusy) return;
       const adj = planAdjustment(plan);
       state.planBusy = true; renderView();
       try{
-        const days = Object.fromEntries(Object.entries(plan.days).map(([d,l])=>[d, l.slice()]));
-        const carried = (plan.carried||[]).slice(), unsched = (plan.unscheduled||[]).slice();
-        adj.moves.forEach(m=>{ carried.push(...m.keys); if(m.to) days[m.to] = planOrderIds(plan, [...(days[m.to]||[]), m.cid]); });
-        adj.removes.forEach(r=>{ days[r.date] = (days[r.date]||[]).filter(x=>x!==r.cid); });
-        adj.adds.forEach(a=>{ days[a.to] = planOrderIds(plan, [...(days[a.to]||[]), a.cid]); });
-        adj.unplaced.forEach(u=>{ carried.push(...u.keys); if(!unsched.includes(u.cid)) unsched.push(u.cid); });
-        const saved = await savePlan({ ...plan, days, carried, unscheduled: unsched, portfolio: portfolioOf(plan.vendorId).map(c=>c.id), status:'confirmed', confirmedAt: nowIso() });
-        const n = await writePlanAgendas(saved);
+        const n = await applyPlanAdjustment(plan, adj, false);
         showToast(`Reajuste confirmado (${n} agenda(s) atualizada(s)).`);
       }catch(e){ showToast('Erro ao aplicar o reajuste.'); }
       state.planBusy = false; renderView();
