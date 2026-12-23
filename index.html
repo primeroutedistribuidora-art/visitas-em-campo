@@ -891,7 +891,7 @@ function(t){t.__bidiEngine__=t.prototype.__bidiEngine__=function(t){var r,n,i,a,
     mgrReportVendor:'', mgrReportCity:'', mgrReportHood:'', mgrEditProductIdx:null, mgrProdImg:{ changed:false, data:null },
     pf:{ cat:'', search:'', busy:false },
     data:{ vendors:[], clients:[], visits:[], orderOnly:[], agendas:[], products:[], productImages:{}, managerAuth:null, suppliers:[], plans:[], orderUsers:[] },
-    mgrConvBy:'vendor', mgrConvExcl:false, mgrConvVendor:'', mgrConvCanal:'', mgrNdCanal:'', mgrNdTipo:'', mgrOrdersEmailEdit:false, mgrOrdersEmailDraft:'', mgrAgendaTab:'day', planVendorId:'', planMonth:'', planSource:'', routeImport:null, planPerDay:12, planSat:false, planOpenDay:null, planBusy:false, mcVendor:'',
+    mgrConvBy:'vendor', mgrConvExcl:false, mgrConvVendor:'', mgrConvCanal:'', mgrNdCanal:'', mgrNdTipo:'', mgrNdProduct:'', mgrOrdersEmailEdit:false, mgrOrdersEmailDraft:'', mgrAgendaTab:'day', planVendorId:'', planMonth:'', planSource:'', routeImport:null, planPerDay:12, planSat:false, planOpenDay:null, planBusy:false, mcVendor:'',
     ordersUsersLoaded:false, moFilter:'pend', moEditId:null, moDelId:null, moNewOpen:false, drvForm:null, drvBusy:false, loginPendingOrders:null, ordLoginError:null, mgrOrdResetId:null, mgrOrdDelId:null,
     ordFrom:null, ordTo:null, ordVendor:'', ordDeliv:'', ordEditId:null,
     suppliersLoaded:false, supPeriod:'all', supStart:null, supEnd:null, supCanal:'', supTipo:'', supExporting:false,
@@ -5893,12 +5893,18 @@ function(t){t.__bidiEngine__=t.prototype.__bidiEngine__=function(t){var r,n,i,a,
   function numericDistribution(visits, canal, tipo, onlyNames){
     const names = onlyNames ? new Set(onlyNames) : null;
     const sorted = visits.filter(v=>visitMatchCT(v, canal||'', tipo||'')).slice().sort((a,b)=> a.timestamp<b.timestamp ? -1 : 1);
-    const latest = new Map(); const clientsAny = new Set();
+    const latest = new Map(); const clientsAny = new Set(); const info = new Map();
     sorted.forEach(v=>(v.productChecks||[]).forEach(x=>{
       if(!x.product || (names && !names.has(x.product))) return;
       latest.set(v.clientId + '|' + x.product, !!x.available);
+      info.set(v.clientId + '|' + x.product, { clientId:v.clientId, ts:v.timestamp, vendor:vendorNameOf(v) });
       clientsAny.add(v.clientId);
     }));
+    // lista de clientes por produto (última verificação de cada cliente)
+    const byProd = {};
+    latest.forEach((avail, key)=>{ const name = key.slice(key.indexOf('|')+1); const i = info.get(key); const c = clientById(i.clientId);
+      (byProd[name] = byProd[name] || []).push({ clientId:i.clientId, client: c ? c.name : 'Cliente removido', avail, ts:i.ts, vendor:i.vendor, bairro: c ? (c.neighborhood||'') : '', cidade: c ? (c.city||'') : '' }); });
+    Object.values(byProd).forEach(l=>l.sort((a,b)=>a.client.localeCompare(b.client)));
     const stat = {};
     latest.forEach((avail, key)=>{ const name = key.slice(key.indexOf('|')+1); const o = stat[name] = stat[name] || { present:0, base:0 }; o.base++; if(avail) o.present++; });
     const catalog = state.data.products || [];
@@ -5907,7 +5913,7 @@ function(t){t.__bidiEngine__=t.prototype.__bidiEngine__=function(t){var r,n,i,a,
     const rows = [...all].map(name=>{ const o = stat[name] || { present:0, base:0 }; return { name, category:catOf(name), present:o.present, base:o.base, pct: o.base ? Math.round(o.present/o.base*100) : null }; });
     const withData = rows.filter(r=>r.base>0).sort((a,b)=> b.pct-a.pct || b.base-a.base || a.name.localeCompare(b.name));
     const noData = rows.filter(r=>!r.base).sort((a,b)=>a.name.localeCompare(b.name));
-    return { rows: withData, noData, clients: clientsAny.size };
+    return { rows: withData, noData, clients: clientsAny.size, byProd };
   }
   const ND_NOTE = 'Percentagem dos clientes onde o produto foi verificado e estava <b>em stock</b> (conta a última verificação de cada cliente no período).';
   function ndChartHtml(nd, title){
@@ -5939,7 +5945,34 @@ function(t){t.__bidiEngine__=t.prototype.__bidiEngine__=function(t){var r,n,i,a,
           </select>
         </div>
       </div>`;
-    return `<div class="stack" style="gap:8px;"><div class="card">${filters}<p class="hint" style="margin:6px 0 0;">${nd.clients} cliente(s) com verificação de prateleira${(canal||tipo) ? ' neste filtro' : ''}.</p></div>${ndChartHtml(nd)}</div>`;
+    return `<div class="stack" style="gap:8px;"><div class="card">${filters}<p class="hint" style="margin:6px 0 0;">${nd.clients} cliente(s) com verificação de prateleira${(canal||tipo) ? ' neste filtro' : ''}.</p></div>${ndChartHtml(nd)}${ndClientsHtml(nd)}</div>`;
+  }
+  // lista dos clientes com / sem o produto (última verificação de cada cliente, respeita os filtros do relatório)
+  function ndClientsHtml(nd){
+    const prods = nd.rows.map(r=>r.name);
+    if(!prods.length) return '';
+    const sel = prods.includes(state.mgrNdProduct) ? state.mgrNdProduct : '';
+    const list = sel ? (nd.byProd[sel] || []) : [];
+    const yes = list.filter(x=>x.avail), no = list.filter(x=>!x.avail);
+    const line = x => `<div class="client-card" style="padding:8px 10px; flex-direction:column; align-items:flex-start; gap:2px;">
+      <div class="client-name">${esc(x.client)}</div>
+      <div class="client-addr">${esc([x.bairro, x.cidade].filter(Boolean).join(', ') || 'Sem localização')} · ${esc(x.vendor)} · verificado em ${esc(fmtDateOnly(localDateStr(x.ts)).slice(0,5))}</div>
+    </div>`;
+    return `<div class="card stack" style="gap:8px;">
+      <div class="section-title" style="margin:0;">Clientes por produto</div>
+      <div class="field">
+        <label for="ndProd">Produto</label>
+        <select id="ndProd" onchange="App.mgrNdProduct(this.value)">
+          <option value="">— Escolher produto —</option>
+          ${nd.rows.map(r=>`<option value="${esc(r.name)}" ${sel===r.name?'selected':''}>${esc(r.name)} (${r.present}/${r.base})</option>`).join('')}
+        </select>
+      </div>
+      ${!sel ? `<div class="hint" style="margin:0;">Escolha um produto para ver os clientes onde estava em stock e onde estava em falta. A lista respeita o período, o vendedor, a zona e os filtros de canal e tipo.</div>` : `
+      <div class="section-title" style="margin:4px 0 0;">Em stock (${yes.length})</div>
+      ${yes.length ? yes.map(line).join('') : '<div class="hint" style="margin:0;">Nenhum cliente.</div>'}
+      <div class="section-title" style="margin:8px 0 0;">Em falta (${no.length})</div>
+      ${no.length ? no.map(line).join('') : '<div class="hint" style="margin:0;">Nenhum cliente.</div>'}`}
+    </div>`;
   }
   /* ----- Taxa de conversão em vendas: visitas com resultado "Venda realizada" ÷ visitas ----- */
   function convGroupKey(v, by){
@@ -6862,7 +6895,7 @@ function(t){t.__bidiEngine__=t.prototype.__bidiEngine__=function(t){var r,n,i,a,
   }
 
   /* ============ GESTOR: CONTROLO (alertas, metas de vendas, estado da ligação) ============ */
-  const APP_VERSION = 'v69';
+  const APP_VERSION = 'v69.1';
   function weekdaysBetween(fromStr, toStr){   // dias úteis (seg-sáb) estritamente entre duas datas (exclui ambas)
     let n = 0, d = dateAdd(fromStr, 1);
     while(d < toStr){ const dow = new Date(d + 'T12:00:00').getDay(); if(dow!==0) n++; d = dateAdd(d, 1); }
@@ -8854,6 +8887,11 @@ function(t){t.__bidiEngine__=t.prototype.__bidiEngine__=function(t){var r,n,i,a,
       ...d.nd.rows.map(r=>[r.name, r.category, I(r.present), I(r.base), { v:r.present/r.base, s:'pct' }]),
       ...d.nd.noData.map(r=>[r.name, r.category, '', I(0), '—']),
     ]});
+    sheets.push({ name:'Clientes por produto', freeze:3, widths:[28,30,12,18,18,18,14], rows:[
+      [{ v:'Clientes onde cada produto foi verificado (última verificação de cada cliente). Filtro: ' + d.ndFilter, s:'note' }], [],
+      H(['Produto','Cliente','Estado','Vendedor','Bairro','Cidade','Verificado em']),
+      ...d.nd.rows.flatMap(r=>(d.nd.byProd[r.name]||[]).map(x=>[r.name, x.client, x.avail ? 'Em stock' : 'Em falta', x.vendor, x.bairro, x.cidade, fmtDateOnly(localDateStr(x.ts))])),
+    ]});
     const crows = [];
     d.agg.list.forEach(g=>Object.values(g.prods).sort((a,b)=>b.n-a.n||a.name.localeCompare(b.name)).forEach(pr=>{
       const u = priceStat(pr.unit), b = priceStat(pr.box);
@@ -10592,6 +10630,11 @@ function(t){t.__bidiEngine__=t.prototype.__bidiEngine__=function(t){var r,n,i,a,
       else state.mgrConvExcl = !!value;
       const box = document.getElementById('convBox');
       if(box) box.innerHTML = reportConvCardHtml(currentReportVisits());
+    },
+    mgrNdProduct(value){
+      state.mgrNdProduct = value || '';
+      const box = document.getElementById('ndBox');
+      if(box) box.innerHTML = reportNdCardHtml(currentReportVisits());
     },
     mgrNdFilter(which, value){
       if(which==='canal'){
