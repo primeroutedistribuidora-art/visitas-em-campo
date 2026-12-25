@@ -1643,7 +1643,12 @@ function(t){t.__bidiEngine__=t.prototype.__bidiEngine__=function(t){var r,n,i,a,
             <span class="chip ${m.remindersEnabled===false ? 'status-warn' : 'status-good'}">Lembretes aos vendedores (16:30): ${m.remindersEnabled===false ? 'desligados' : 'ligados'}</span>
             <span class="visit-meta">${state.data.vendors.filter(x=>x.email).length} vendedor(es) com email${m.remindersFor ? ' · último: ' + esc(fmtDateOnly(m.remindersFor).slice(0,5)) : ''}</span>
           </div>
+          <div class="row-wrap" style="gap:8px; align-items:center;">
+            <span class="chip ${m.pendingEnabled===false ? 'status-warn' : 'status-good'}">Lembrete diário de encomendas por entregar (08:00): ${m.pendingEnabled===false ? 'desligado' : 'ligado'}</span>
+            <span class="visit-meta">${state.data.vendors.filter(x=>x.email).length} vendedor(es) e ${pendingToList().length} gestor(es) de encomendas com email${m.pendingFor ? ' · último: ' + esc(fmtDateOnly(m.pendingFor).slice(0,5)) : ''}</span>
+          </div>
           <div class="row-wrap" style="gap:8px;">
+            <button class="btn btn-secondary btn-sm" onclick="App.ordersPendingToggle()">${m.pendingEnabled===false ? 'Ligar lembrete de entregas' : 'Desligar lembrete de entregas'}</button>
             <button class="btn btn-secondary btn-sm" onclick="App.ordersRemindersToggle()">${m.remindersEnabled===false ? 'Ligar lembretes' : 'Desligar lembretes'}</button>
             <button class="btn btn-secondary btn-sm" onclick="App.ordersMailToggle()">${m.enabled===false ? 'Ligar envio automático' : 'Desligar envio automático'}</button>
             <button class="btn btn-secondary btn-sm" onclick="App.ordersWeeklyToggle()">${m.weeklyEnabled===false ? 'Ligar resumo semanal' : 'Desligar resumo semanal'}</button>
@@ -3604,8 +3609,26 @@ function(t){t.__bidiEngine__=t.prototype.__bidiEngine__=function(t){var r,n,i,a,
   }
   /* ============ UTILIZADOR DE ENCOMENDAS (criado pelo gestor) ============ */
   function ordersUserById(id){ return (state.data.orderUsers||[]).find(x=>x.id===id); }
-  async function addOrdersUser(name, hash, salt, type){
-    const body = { name, type: type==='driver' ? 'driver' : 'desk', passwordHash: state.secure ? null : hash, passSalt:salt, createdAt: nowIso() };
+  // emails dos gestores de encomendas (utilizadores "Gestão de encomendas" com email): o robô do lembrete diário lê-os em settings/ordersMail.pendingTo
+  function pendingToList(){
+    return Array.from(new Set((state.data.orderUsers||[]).filter(x=>x.type!=='driver' && EMAIL_RE.test(String(x.email||'').trim())).map(x=>String(x.email).trim().toLowerCase()))).sort();
+  }
+  async function syncPendingTo(){
+    if(state.dbMode!=='live' || !state.session || state.session.role!=='manager') return;
+    const want = pendingToList().join(',');
+    const cur = String((state.data.ordersMail && state.data.ordersMail.pendingTo) || '');
+    if(want === cur) return;
+    try{ await db.doc('settings/ordersMail').set({ pendingTo: want }, { merge:true }); }catch(e){}
+  }
+  function maybeSyncPendingTo(){
+    if(state.dbMode!=='live' || !state.session || state.session.role!=='manager' || !state.ordersUsersLoaded || state.data.ordersMail===undefined) return;
+    const want = pendingToList().join(',');
+    if(state.pendingToTried === want) return;
+    state.pendingToTried = want;
+    syncPendingTo();
+  }
+  async function addOrdersUser(name, hash, salt, type, email){
+    const body = { name, type: type==='driver' ? 'driver' : 'desk', email: email || '', passwordHash: state.secure ? null : hash, passSalt:salt, createdAt: nowIso() };
     let id;
     if(state.dbMode==='live'){
       const ref = await db.collection('orderUsers').add(body); id = ref.id;
@@ -3635,6 +3658,7 @@ function(t){t.__bidiEngine__=t.prototype.__bidiEngine__=function(t){var r,n,i,a,
     if(state.dbMode==='live'){ try{ await db.collection('orderUsers').doc(id).delete(); }catch(e){} }
     state.data.orderUsers = (state.data.orderUsers||[]).filter(x=>x.id!==id);
     if(state.dbMode==='offline') saveOfflineStore();
+    syncPendingTo();
   }
   // quem fez a alteração (fica registado nas encomendas e nas entregas)
   function actorName(){
@@ -3654,6 +3678,8 @@ function(t){t.__bidiEngine__=t.prototype.__bidiEngine__=function(t){var r,n,i,a,
             <select id="mgrOrdType"><option value="desk">Gestão de encomendas (vê, corrige e entrega)</option><option value="driver">Motorista (só confirma entregas)</option></select></div>
           <div class="field"><label for="mgrOrdName">Nome</label>
             <input type="text" id="mgrOrdName" placeholder="ex: Armazém Maputo ou João (motorista)" autocomplete="off" /></div>
+          <div class="field"><label for="mgrOrdEmail">Email (opcional, só para a Gestão de encomendas)</label>
+            <input type="email" id="mgrOrdEmail" placeholder="para receber o lembrete diário de encomendas por entregar" autocomplete="off" /></div>
           <div class="row-wrap" style="gap:10px;">
             <div class="field" style="flex:1; min-width:140px;"><label for="mgrOrdPass">Password</label><input type="password" id="mgrOrdPass" placeholder="••••••" autocomplete="new-password" /></div>
             <div class="field" style="flex:1; min-width:140px;"><label for="mgrOrdPass2">Confirmar</label><input type="password" id="mgrOrdPass2" placeholder="••••••" autocomplete="new-password" /></div>
@@ -3667,6 +3693,10 @@ function(t){t.__bidiEngine__=t.prototype.__bidiEngine__=function(t){var r,n,i,a,
             <div style="min-width:0; flex:1 1 180px;">
               <div class="client-name">${esc(x.name)}</div>
               <div class="client-recency">${x.type==='driver' ? '<span class="chip status-neutral">Motorista</span> confirma as entregas' : 'Gere as encomendas da equipa'}</div>
+              ${x.type==='driver' ? '' : `<div class="row-wrap" style="gap:6px; margin-top:6px; align-items:center;">
+                <input type="email" id="mgrOrdEmail_${x.id}" value="${esc(x.email||'')}" placeholder="Email para o lembrete diário" style="flex:1; min-width:160px;" aria-label="Email de ${esc(x.name)}" />
+                <button class="btn btn-secondary btn-sm" onclick="App.mgrOrdSaveEmail('${x.id}')">Guardar email</button>
+              </div>`}
             </div>
             <div class="row-wrap" style="gap:6px; flex:none;">
               <button class="btn btn-ghost btn-sm" onclick="App.mgrOrdToggleReset('${x.id}')">${resetOpen ? 'Cancelar' : 'Repor password'}</button>
@@ -3811,6 +3841,7 @@ function(t){t.__bidiEngine__=t.prototype.__bidiEngine__=function(t){var r,n,i,a,
           </div>
         </div>
         ${reportDeliveryHtml(ordDeskVisits(true))}
+        ${reportFulfilmentHtml(ordDeskVisits(true))}
         ${deliveryRouteHtml(ordDeskVisits(true))}
         ${list.length ? `
           <div class="card stack" style="gap:10px;">
@@ -3943,6 +3974,7 @@ function(t){t.__bidiEngine__=t.prototype.__bidiEngine__=function(t){var r,n,i,a,
     }
     setTimeout(maybeAutoPlans, 0);
     setTimeout(maybeAutoAdjust, 0);
+    setTimeout(maybeSyncPendingTo, 0);
     if(state.session.role==='supplier' && state.suppliersLoaded && !supplierById(state.session.supplierId)){
       // acesso removido pelo gestor
       state.session = null; try{ localStorage.removeItem('visitasEmCampo.session'); }catch(e){}
@@ -5533,6 +5565,140 @@ function(t){t.__bidiEngine__=t.prototype.__bidiEngine__=function(t){var r,n,i,a,
       </div>` : `<div class="card"><p class="hint" style="margin:0;">Todas as encomendas do período foram entregues.</p></div>`}
     `;
   }
+
+  /* ----- Encomendas colocadas vs entregues (quantidades) e vendas perdidas ----- */
+  // perda confirmada = quantidade em falta nas entregas parciais; em risco = por entregar há mais de 7 dias
+  const LOST_RISK_DAYS = 7;
+  function bagAdd(b, u, q){ if(q) b[u] = (b[u]||0) + q; }
+  function fmtQty(n){ return String(Math.round(n*100)/100).replace('.', ','); }
+  function bagText(b){ const ks = Object.keys(b).filter(k=>b[k] > 0.0001); return ks.length ? ks.map(k=>fmtQty(b[k]) + ' ' + ORDER_UNIT_SHORT[k]).join(' + ') : '0'; }
+  function bagSum(b){ return Object.keys(b).reduce((a,k)=>a+(b[k]||0), 0); }
+  // % de cumprimento na unidade principal (a que tem mais quantidade colocada)
+  function bagPct(num, den){ const ks = Object.keys(den).sort((a,b)=>den[b]-den[a]); const k = ks[0]; return k && den[k] > 0 ? Math.round(Math.min(num[k]||0, den[k]) / den[k] * 100) : null; }
+  function newFuAgg(){ return { placed:{}, delivered:{}, lost:{}, pending:{}, placedValue:0, lostValue:0, pendingValue:0, orders:0 }; }
+  function fulfilmentStats(visits){
+    const orders = visits.filter(v=>(v.orderItems||[]).length);
+    const now = Date.now(), showVal = canSeePrices();
+    const prod = {}, vend = {}, cli = {}, reasons = {};
+    const total = newFuAgg();
+    const lostOrders = [], riskOrders = [];
+    let nFull = 0, nPartial = 0, nPending = 0;
+    orders.forEach(v=>{
+      const delivered = isDelivered(v), partial = delivered && !!v.delivery.partial;
+      if(partial) nPartial++; else if(delivered) nFull++; else nPending++;
+      const got = {}; ((v.delivery && v.delivery.deliveredItems) || []).forEach(x=>{ got[x.product + '|' + normOrderUnit(x.unit)] = parseFloat(x.quantity) || 0; });
+      const vid = v.vendorId || '', cid = v.clientId || ('n:' + (v.clientName||''));
+      const vA = vend[vid] = vend[vid] || Object.assign(newFuAgg(), { name: vendorNameOf(v) });
+      const cA = cli[cid] = cli[cid] || Object.assign(newFuAgg(), { name: v.clientName || (clientById(v.clientId)||{}).name || 'Cliente' });
+      const miss = [];
+      let orderLost = false;
+      (v.orderItems||[]).forEach(o=>{
+        const want = parseFloat(String(o.quantity).replace(',','.')) || 0; if(want <= 0) return;
+        const u = normOrderUnit(o.unit), key = o.product + '|' + u;
+        let g = 0, m = 0, pe = 0;
+        if(delivered && !partial) g = want;
+        else if(partial){ g = Math.min(want, got[key] || 0); m = want - g; }
+        else pe = want;
+        const val = showVal ? itemValue(o) : null, uv = val!=null ? val/want : null;
+        const pa = prod[key] = prod[key] || Object.assign(newFuAgg(), { product:o.product, unit:u });
+        [pa, vA, cA, total].forEach(a=>{
+          bagAdd(a.placed, u, want); bagAdd(a.delivered, u, g); bagAdd(a.lost, u, m); bagAdd(a.pending, u, pe);
+          if(uv!=null){ a.placedValue += uv*want; a.lostValue += uv*m; a.pendingValue += uv*pe; }
+        });
+        if(m > 1e-9){ miss.push({ product:o.product, unit:u, qty:m }); orderLost = true; }
+      });
+      [vA, cA, total].forEach(a=>{ a.orders++; });
+      if(orderLost){
+        const reason = (v.delivery && v.delivery.reason) || 'Sem motivo registado';
+        reasons[reason] = (reasons[reason]||0) + 1;
+        lostOrders.push({ client: cA.name, vendor: vA.name, at: v.delivery.deliveredAt || v.timestamp, placed: v.timestamp, miss, reason, note: (v.delivery.note && v.delivery.note !== reason) ? v.delivery.note : '' });
+      }
+      if(!delivered){
+        const age = Math.max(0, now - new Date(v.timestamp).getTime());
+        if(age > LOST_RISK_DAYS*86400000){
+          const att = (v.deliveryAttempts || []).slice(-1)[0];
+          riskOrders.push({ client: cA.name, vendor: vA.name, placed: v.timestamp, age, items: (v.orderItems||[]).map(orderItemText).join('; '), plain: (v.orderItems||[]).map(o=>o.product + ' — ' + o.quantity + ' ' + ORDER_UNIT_SHORT[normOrderUnit(o.unit)]).join('; '), attempt: att ? (att.reason || att.note || 'tentativa falhada') : '' });
+        }
+      }
+    });
+    lostOrders.sort((a,b)=> a.at < b.at ? 1 : -1);
+    riskOrders.sort((a,b)=> b.age - a.age);
+    const toList = m => Object.values(m);
+    return { orders: orders.length, nFull, nPartial, nPending, total, prod: toList(prod), vend: toList(vend), cli: toList(cli), reasons: Object.entries(reasons).sort((a,b)=>b[1]-a[1]), lostOrders, riskOrders, showVal };
+  }
+  // encomendas (com e sem visita) do período e filtros do relatório do gestor
+  function reportOrderSet(){
+    const range = reportDateRange(state.mgrReportPeriod || 'all', state.mgrReportCustomStart, state.mgrReportCustomEnd);
+    const rv = state.mgrReportVendor || '';
+    return orderVisits().filter(v=>{
+      if(!(v.orderItems||[]).length) return false;
+      const d = localDateStr(v.timestamp);
+      if((range.start && d < range.start) || (range.end && d > range.end)) return false;
+      if(rv && v.vendorId !== rv) return false;
+      if(areaActive() && !clientInArea(clientById(v.clientId))) return false;
+      return true;
+    });
+  }
+  function fuProgressBar(a){
+    const t = bagSum(a.placed) || 1;
+    const seg = (n, col)=> n > 0 ? `<div style="flex:${n}; background:${col};"></div>` : '';
+    return `<div style="display:flex; height:8px; border-radius:4px; overflow:hidden; background:var(--surface-2); gap:2px;" role="img" aria-label="entregue ${fmtQty(bagSum(a.delivered))}, por entregar ${fmtQty(bagSum(a.pending))}, perdido ${fmtQty(bagSum(a.lost))}">${seg(bagSum(a.delivered), 'var(--status-good-fg)')}${seg(bagSum(a.pending), 'var(--status-warn-fg)')}${seg(bagSum(a.lost), 'var(--status-bad-fg)')}</div>`;
+  }
+  function fuLineHtml(name, a, sub, withVal){
+    const pct = bagPct(a.delivered, a.placed);
+    return `<div class="stack" style="gap:4px;">
+      <div class="row-wrap" style="justify-content:space-between; gap:8px;"><span class="client-name" style="min-width:0;">${esc(name)}${sub ? ` <span style="color:var(--ink-muted); font-weight:400;">${esc(sub)}</span>` : ''}</span><span class="visit-meta"><b>${pct!=null ? pct + '%' : '—'}</b> entregue</span></div>
+      ${fuProgressBar(a)}
+      <div class="visit-meta">Colocado <b>${bagText(a.placed)}</b> · Entregue <b style="color:var(--status-good-fg);">${bagText(a.delivered)}</b>${bagSum(a.pending) > 0.0001 ? ` · Por entregar <b style="color:var(--status-warn-fg);">${bagText(a.pending)}</b>` : ''}${bagSum(a.lost) > 0.0001 ? ` · Perdido <b style="color:var(--status-bad-fg);">${bagText(a.lost)}</b>${withVal && a.lostValue ? ' (' + esc(fmtMT(a.lostValue)) + ')' : ''}` : ''}</div>
+    </div>`;
+  }
+  function reportFulfilmentHtml(visits){
+    const st = fulfilmentStats(visits);
+    if(!st.orders) return '';
+    const t = st.total, pctDel = bagPct(t.delivered, t.placed), pctLost = bagPct(t.lost, t.placed);
+    const tile = (num, label, sub, color)=>`<div class="stat-tile"><div class="stat-num mono" style="${color ? 'color:' + color + ';' : ''} font-size:20px;">${num}</div><div class="stat-label">${label}${sub ? `<br><span style="color:var(--ink-muted);">${sub}</span>` : ''}</div></div>`;
+    const prods = st.prod.slice().sort((a,b)=>bagSum(b.placed)-bagSum(a.placed) || a.product.localeCompare(b.product));
+    const vend = st.vend.slice().sort((a,b)=>bagSum(b.placed)-bagSum(a.placed) || a.name.localeCompare(b.name));
+    const lostProd = st.prod.filter(x=>bagSum(x.lost) > 1e-9).sort((a,b)=>bagSum(b.lost)-bagSum(a.lost));
+    const lostVend = st.vend.filter(x=>bagSum(x.lost) > 1e-9).sort((a,b)=>bagSum(b.lost)-bagSum(a.lost));
+    const lostCli = st.cli.filter(x=>bagSum(x.lost) > 1e-9).sort((a,b)=>bagSum(b.lost)-bagSum(a.lost));
+    const lostLine = (name, a) => `<div class="row-wrap" style="justify-content:space-between; gap:8px;"><span class="client-name" style="min-width:0;">${esc(name)}</span><span class="visit-meta"><b style="color:var(--status-bad-fg);">${bagText(a.lost)}</b>${a.lostValue ? ' · ' + esc(fmtMT(a.lostValue)) : ''}</span></div>`;
+    return `
+      <div class="section-title" style="margin:6px 0 0;">Encomendas colocadas vs entregues</div>
+      <p class="hint">Quantidades colocadas pelos vendedores e quantidades realmente entregues (incluem as encomendas sem visita). Nas entregas parciais conta o que o motorista registou.</p>
+      <div class="statgrid" style="grid-template-columns:repeat(2,1fr);">
+        ${tile(esc(bagText(t.placed)), 'Colocado', st.orders + ' encomenda(s)')}
+        ${tile(esc(bagText(t.delivered)), 'Entregue', pctDel!=null ? pctDel + '% do colocado' : '', 'var(--status-good-fg)')}
+        ${tile(esc(bagText(t.pending)), 'Por entregar', st.nPending + ' encomenda(s)', bagSum(t.pending) ? 'var(--status-warn-fg)' : '')}
+        ${tile(esc(bagText(t.lost)), 'Perdido', st.nPartial + ' entrega(s) parcial(is)', bagSum(t.lost) ? 'var(--status-bad-fg)' : '')}
+      </div>
+      <div class="card stack" style="gap:12px;"><div class="section-title">Por produto</div>
+        ${prods.map(a=>fuLineHtml(a.product, a, '(' + ORDER_UNIT_SHORT[a.unit] + ')', st.showVal)).join('')}
+      </div>
+      ${vend.length > 1 ? `<div class="card stack" style="gap:12px;"><div class="section-title">Por vendedor</div>${vend.map(a=>fuLineHtml(a.name, a, '', st.showVal)).join('')}</div>` : ''}
+      <div class="section-title" style="margin:6px 0 0;">Vendas perdidas</div>
+      <p class="hint">Perda confirmada = quantidade em falta nas entregas parciais. As encomendas ainda por entregar não são perda, mas as que passam de ${LOST_RISK_DAYS} dias ficam <b>em risco</b>. As encomendas sem visita canceladas pelo vendedor são apagadas e não aparecem aqui.</p>
+      <div class="statgrid" style="grid-template-columns:repeat(2,1fr);">
+        ${tile(esc(bagText(t.lost)), 'Perda confirmada', st.showVal && t.lostValue ? esc(fmtMT(t.lostValue)) : '', bagSum(t.lost) ? 'var(--status-bad-fg)' : '')}
+        ${tile(pctLost!=null ? pctLost + '%' : '—', 'Taxa de perda', 'do colocado')}
+        ${tile(String(st.riskOrders.length), 'Em risco', 'por entregar há +' + LOST_RISK_DAYS + ' dias', st.riskOrders.length ? 'var(--status-warn-fg)' : '')}
+        ${tile(esc(bagText(t.pending)), 'Por entregar', st.showVal && t.pendingValue ? esc(fmtMT(t.pendingValue)) : '')}
+      </div>
+      ${!st.lostOrders.length ? `<div class="card"><p class="hint" style="margin:0;">Sem entregas parciais neste período: não há perda confirmada.</p></div>` : `
+      <div class="card stack" style="gap:8px;"><div class="section-title">Perda por produto</div>${lostProd.map(a=>lostLine(a.product + ' (' + ORDER_UNIT_SHORT[a.unit] + ')', a)).join('')}</div>
+      ${lostVend.length > 1 ? `<div class="card stack" style="gap:8px;"><div class="section-title">Perda por vendedor</div>${lostVend.map(a=>lostLine(a.name, a)).join('')}</div>` : ''}
+      <div class="card stack" style="gap:8px;"><div class="section-title">Perda por cliente</div>${lostCli.slice(0,10).map(a=>lostLine(a.name, a)).join('')}${lostCli.length > 10 ? `<div class="hint" style="margin:0;">+ ${lostCli.length - 10} cliente(s). A lista completa está no Excel.</div>` : ''}</div>
+      <div class="card stack" style="gap:8px;"><div class="section-title">Motivos</div>${st.reasons.map(([r,n])=>`<div class="row-wrap" style="justify-content:space-between; gap:8px;"><span>${esc(r)}</span><span class="visit-meta"><b>${n}</b> encomenda(s)</span></div>`).join('')}</div>
+      <div class="card stack" style="gap:8px;"><div class="section-title">Entregas parciais (${st.lostOrders.length})</div>
+        ${st.lostOrders.slice(0,15).map(r=>`<div><div class="client-name">${esc(r.client)}</div><div class="visit-meta">${esc(r.vendor)} · entregue em ${esc(fmtDateTime(r.at))}</div><div class="visit-meta"><b>Em falta:</b> ${r.miss.map(m=>esc(m.product) + ' — ' + esc(fmtQty(m.qty)) + ' ' + ORDER_UNIT_SHORT[m.unit]).join('; ')} · ${esc(r.reason)}${r.note ? ' · ' + esc(r.note) : ''}</div></div>`).join('')}
+        ${st.lostOrders.length > 15 ? `<div class="hint" style="margin:0;">+ ${st.lostOrders.length - 15} mais antigas. A lista completa está no Excel.</div>` : ''}
+      </div>`}
+      ${st.riskOrders.length ? `<div class="card stack" style="gap:8px;"><div class="section-title">Em risco: por entregar há mais de ${LOST_RISK_DAYS} dias (${st.riskOrders.length})</div>
+        ${st.riskOrders.slice(0,10).map(r=>`<div><div class="client-name">${esc(r.client)}</div><div class="visit-meta">${esc(r.vendor)} · encomenda de ${esc(fmtDateTime(r.placed))} · há ${esc(fmtDur(r.age))}</div><div class="visit-meta">${r.items}${r.attempt ? ' · última tentativa: ' + esc(r.attempt) : ''}</div></div>`).join('')}
+        ${st.riskOrders.length > 10 ? `<div class="hint" style="margin:0;">+ ${st.riskOrders.length - 10} encomenda(s). A lista completa está no Excel.</div>` : ''}
+      </div>` : ''}
+    `;
+  }
   function reportDeliveryHtml(visits){
     const st = deliveryStats(visits);
     if(!st.total) return `<div class="card"><div class="section-title">Tempo de entrega das encomendas</div><p class="hint">Ainda sem encomendas neste período.</p></div>`;
@@ -6895,7 +7061,7 @@ function(t){t.__bidiEngine__=t.prototype.__bidiEngine__=function(t){var r,n,i,a,
   }
 
   /* ============ GESTOR: CONTROLO (alertas, metas de vendas, estado da ligação) ============ */
-  const APP_VERSION = 'v69.1';
+  const APP_VERSION = 'v70';
   function weekdaysBetween(fromStr, toStr){   // dias úteis (seg-sáb) estritamente entre duas datas (exclui ambas)
     let n = 0, d = dateAdd(fromStr, 1);
     while(d < toStr){ const dow = new Date(d + 'T12:00:00').getDay(); if(dow!==0) n++; d = dateAdd(d, 1); }
@@ -8316,6 +8482,7 @@ function(t){t.__bidiEngine__=t.prototype.__bidiEngine__=function(t){var r,n,i,a,
             <select id="mgrOrdersVendor" onchange="App.mgrOrdersSet('vendor', this.value)"><option value="">Todos os vendedores</option>${vendors.map(x=>`<option value="${esc(x.id)}" ${state.mgrOrdersVendor===x.id?'selected':''}>${esc(x.name)}</option>`).join('')}</select></div>
         </div>
         ${reportDeliveryHtml(allList)}
+        ${reportFulfilmentHtml(allList)}
         ${deliveryRouteHtml(allList)}
         ${list.length ? `
           <div class="card stack" style="gap:10px;">
@@ -8739,7 +8906,7 @@ function(t){t.__bidiEngine__=t.prototype.__bidiEngine__=function(t){var r,n,i,a,
       generated: new Date(), periodLabel: reportPeriodLabel(), vendorLabel: rv ? (vendorById(rv)?.name || 'Vendedor') : 'Todos os vendedores', areaLabel: areaLabel(),
       visits, totalDone: visits.length, totalMeta, daysWithMeta, avgMeta: daysWithMeta ? totalMeta/daysWithMeta : 0,
       pct: totalMeta ? visits.length/totalMeta : null,
-      days, vendorsPresent, perDay, metaDays, metaVendors, byVendor, byChannel, byType, products, dl: deliveryStats(visits), conv, convSc, convFilter, nd, ndFilter, agg, compFilter, records, single: !!rv
+      days, vendorsPresent, perDay, metaDays, metaVendors, byVendor, byChannel, byType, products, dl: deliveryStats(visits), fu: fulfilmentStats(reportOrderSet()), conv, convSc, convFilter, nd, ndFilter, agg, compFilter, records, single: !!rv
     };
   }
   function reportFilename(ext){
@@ -8879,6 +9046,31 @@ function(t){t.__bidiEngine__=t.prototype.__bidiEngine__=function(t){var r,n,i,a,
         ...dl.byVendor.map(x=>[x.name, I(x.total), I(x.delivered), I(x.pending), x.avg!=null ? fmtDur(x.avg) : '—', hrs(x.avg)]), [],
         H(['Encomenda registada em','Vendedor','Cliente','Entregue em','Tempo de entrega','Horas','Estado']),
         ...dl.rows.map(r=>[fmtDateTime(r.placed), r.vendor, r.client, r.deliveredAt ? fmtDateTime(r.deliveredAt) : '', r.done ? (r.lead!=null ? fmtDur(r.lead) : 'sem data') : 'há ' + fmtDur(r.age), hrs(r.lead!=null ? r.lead : r.age), r.done ? 'Entregue' : 'Pendente']),
+      ]});
+    }
+    {
+      const fu = d.fu, q = n => ({ v: Math.round(n*100)/100, s:'money' }), pc = (a,b)=> b>0 ? { v: Math.min(a,b)/b, s:'pct' } : '';
+      const pr = fu.prod.slice().sort((a,b)=>bagSum(b.placed)-bagSum(a.placed) || a.product.localeCompare(b.product));
+      sheets.push({ name:'Colocado vs entregue', freeze:3, widths:[34,12,12,12,14,12,14,16], rows:[
+        [{ v:'Quantidades colocadas pelos vendedores vs entregues (inclui encomendas sem visita). Entrega parcial: conta o que o motorista registou.', s:'note' }], [],
+        H(['Produto','Unidade','Colocado','Entregue','Por entregar','Perdido','Cumprimento (%)']),
+        ...pr.map(a=>{ const u = a.unit, pl = a.placed[u]||0; return [a.product, ORDER_UNIT_SHORT[u], q(pl), q(a.delivered[u]||0), q(a.pending[u]||0), q(a.lost[u]||0), pc(a.delivered[u]||0, pl)]; }), [],
+        H(['Vendedor','Encomendas','Colocado','Entregue','Por entregar','Perdido','Cumprimento (%)']),
+        ...fu.vend.slice().sort((a,b)=>b.orders-a.orders || a.name.localeCompare(b.name)).map(a=>[a.name, I(a.orders), bagText(a.placed), bagText(a.delivered), bagText(a.pending), bagText(a.lost), bagPct(a.delivered, a.placed)!=null ? { v:bagPct(a.delivered, a.placed)/100, s:'pct' } : '']),
+      ]});
+      sheets.push({ name:'Vendas perdidas', freeze:3, widths:[30,26,26,34,14,30,30], rows:[
+        [{ v:'Perda confirmada = quantidade em falta nas entregas parciais. Em risco = por entregar há mais de ' + LOST_RISK_DAYS + ' dias. Encomendas sem visita canceladas pelo vendedor são apagadas e não entram.', s:'note' }], [],
+        [{ v:'Perda confirmada', s:'bold' }, bagText(fu.total.lost)], ...(fu.showVal && fu.total.lostValue ? [[{ v:'Valor perdido (MT)', s:'bold' }, M(fu.total.lostValue)]] : []),
+        [{ v:'Taxa de perda', s:'bold' }, bagPct(fu.total.lost, fu.total.placed)!=null ? bagPct(fu.total.lost, fu.total.placed) + '%' : '—'], [{ v:'Em risco (por entregar há +' + LOST_RISK_DAYS + ' dias)', s:'bold' }, I(fu.riskOrders.length)], [],
+        H(['Produto','Unidade','Perdido','Valor perdido (MT)']),
+        ...fu.prod.filter(a=>bagSum(a.lost)>1e-9).sort((a,b)=>bagSum(b.lost)-bagSum(a.lost)).map(a=>[a.product, ORDER_UNIT_SHORT[a.unit], q(a.lost[a.unit]||0), fu.showVal && a.lostValue ? M(a.lostValue) : '']), [],
+        H(['Cliente','Perdido','Valor perdido (MT)']),
+        ...fu.cli.filter(a=>bagSum(a.lost)>1e-9).sort((a,b)=>bagSum(b.lost)-bagSum(a.lost)).map(a=>[a.name, bagText(a.lost), fu.showVal && a.lostValue ? M(a.lostValue) : '']), [],
+        H(['Motivo','Encomendas']), ...fu.reasons.map(([r,n])=>[r, I(n)]), [],
+        H(['Cliente','Vendedor','Entregue em','Em falta','','Motivo','Nota']),
+        ...fu.lostOrders.map(r=>[r.client, r.vendor, fmtDateTime(r.at), r.miss.map(m=>m.product + ' — ' + fmtQty(m.qty) + ' ' + ORDER_UNIT_SHORT[m.unit]).join('; '), '', r.reason, r.note]), [],
+        H(['Em risco: cliente','Vendedor','Encomenda de','Produtos','Dias','Última tentativa']),
+        ...fu.riskOrders.map(r=>[r.client, r.vendor, fmtDateTime(r.placed), r.plain, I(Math.floor(r.age/86400000)), r.attempt]),
       ]});
     }
     sheets.push({ name:'Distribuição numérica', freeze:3, widths:[34,22,16,16,14], rows:[
@@ -9057,6 +9249,20 @@ function(t){t.__bidiEngine__=t.prototype.__bidiEngine__=function(t){var r,n,i,a,
       table(['Encomenda','Vendedor','Cliente','Entregue em','Tempo'], [30,30,48,30,26], ['l','l','l','l','r'],
         shown.map(r=>[fmtDateTime(r.placed), r.vendor, r.client, r.deliveredAt ? fmtDateTime(r.deliveredAt) : '-', r.done ? (r.lead!=null ? fmtDur(r.lead) : 'sem data') : 'pendente ' + fmtDur(r.age)]));
     }
+    if(d.fu.orders){
+      const fu = d.fu, t = fu.total, plain = x => String(x).replace(/<[^>]*>/g,'');
+      section('Encomendas colocadas vs entregues', 'Quantidades colocadas pelos vendedores vs entregues (inclui encomendas sem visita).');
+      para('Colocado: ' + bagText(t.placed) + ' | Entregue: ' + bagText(t.delivered) + ' | Por entregar: ' + bagText(t.pending) + ' | Perdido: ' + bagText(t.lost));
+      table(['Produto','Unid.','Colocado','Entregue','Por entregar','Perdido'], [62,16,26,26,28,26], ['l','l','r','r','r','r'],
+        fu.prod.slice().sort((a,b)=>bagSum(b.placed)-bagSum(a.placed)).slice(0,40).map(a=>[a.product, ORDER_UNIT_SHORT[a.unit], fmtQty(a.placed[a.unit]||0), fmtQty(a.delivered[a.unit]||0), fmtQty(a.pending[a.unit]||0), fmtQty(a.lost[a.unit]||0)]));
+      section('Vendas perdidas', 'Perda confirmada = quantidade em falta nas entregas parciais. Em risco = por entregar há mais de ' + LOST_RISK_DAYS + ' dias.');
+      para('Perda confirmada: ' + bagText(t.lost) + (fu.showVal && t.lostValue ? ' (' + fmtMT(t.lostValue) + ')' : '') + ' | Taxa de perda: ' + (bagPct(t.lost, t.placed)!=null ? bagPct(t.lost, t.placed) + '%' : '-') + ' | Em risco: ' + fu.riskOrders.length + ' encomenda(s)');
+      if(fu.lostOrders.length){
+        table(['Cliente','Vendedor','Em falta','Motivo'], [48,32,60,44], ['l','l','l','l'],
+          fu.lostOrders.slice(0,40).map(r=>[r.client, r.vendor, r.miss.map(m=>m.product + ' ' + fmtQty(m.qty) + ' ' + ORDER_UNIT_SHORT[m.unit]).join('; '), r.reason]));
+        if(fu.lostOrders.length > 40) para('A mostrar 40 entregas parciais. O Excel inclui todas.');
+      }else para('Sem entregas parciais neste período.');
+    }
     section('Distribuição numérica por produto', d.ndFilter + ' | ' + d.nd.clients + ' cliente(s) com verificação de prateleira. % dos clientes onde o produto estava em stock (última verificação de cada cliente).');
     if(!d.nd.rows.length) para('Ainda sem verificações de prateleira neste período.');
     else{
@@ -9216,6 +9422,7 @@ function(t){t.__bidiEngine__=t.prototype.__bidiEngine__=function(t){var r,n,i,a,
         ${reportConvHtml(visits)}
         ${reportBarListHtml('Produtos encomendados (vendas)', productRows, 'Ainda sem encomendas neste período.')}
         ${reportDeliveryHtml(visits)}
+        ${reportFulfilmentHtml(reportOrderSet())}
         ${reportNdHtml(visits)}
         ${reportCompetitionHtml(visits)}
       </div>
@@ -9574,7 +9781,10 @@ function(t){t.__bidiEngine__=t.prototype.__bidiEngine__=function(t){var r,n,i,a,
       if(pass !== conf){ showToast('As passwords não coincidem.'); return; }
       const salt = 'encomendas:' + name;
       const type = document.getElementById('mgrOrdType')?.value === 'driver' ? 'driver' : 'desk';
-      await addOrdersUser(name, await hashPassword(pass, salt), salt, type);
+      const email = (document.getElementById('mgrOrdEmail')?.value || '').trim();
+      if(email && !EMAIL_RE.test(email)){ showToast('O email não parece válido.'); return; }
+      await addOrdersUser(name, await hashPassword(pass, salt), salt, type, type==='driver' ? '' : email);
+      syncPendingTo();
       showToast(type==='driver' ? 'Motorista criado.' : 'Utilizador de encomendas criado.');
       renderView();
     },
@@ -9589,6 +9799,15 @@ function(t){t.__bidiEngine__=t.prototype.__bidiEngine__=function(t){var r,n,i,a,
       const salt = 'encomendas:' + x.name;
       await updateOrdersUserPassword(id, await hashPassword(pass, salt), salt);
       state.mgrOrdResetId = null; showToast('Password reposta.'); renderView();
+    },
+    async mgrOrdSaveEmail(id){
+      const x = ordersUserById(id); if(!x) return;
+      const email = (document.getElementById('mgrOrdEmail_' + id)?.value || '').trim();
+      if(email && !EMAIL_RE.test(email)){ showToast('O email não parece válido.'); return; }
+      try{ if(state.dbMode==='live') await db.collection('orderUsers').doc(id).update({ email }); }catch(e){ showToast('Erro ao guardar o email.'); return; }
+      x.email = email; if(state.dbMode==='offline') saveOfflineStore();
+      await syncPendingTo();
+      showToast(email ? 'Email guardado.' : 'Email removido.'); renderView();
     },
     async mgrOrdDelete(id){ await removeOrdersUser(id); state.mgrOrdDelId = null; showToast('Utilizador removido.'); renderView(); },
     supFilter(which, value){
@@ -10684,6 +10903,11 @@ function(t){t.__bidiEngine__=t.prototype.__bidiEngine__=function(t){var r,n,i,a,
     async ordersMailToggle(){
       const m = state.data.ordersMail || {};
       try{ await db.doc('settings/ordersMail').set({ enabled: m.enabled===false }, { merge:true }); showToast(m.enabled===false ? 'Envio automático ligado.' : 'Envio automático desligado.'); }
+      catch(e){ showToast(secErrMsg(e)); }
+    },
+    async ordersPendingToggle(){
+      const m = state.data.ordersMail || {};
+      try{ await db.doc('settings/ordersMail').set({ pendingEnabled: m.pendingEnabled===false }, { merge:true }); showToast(m.pendingEnabled===false ? 'Lembrete de entregas ligado.' : 'Lembrete de entregas desligado.'); }
       catch(e){ showToast(secErrMsg(e)); }
     },
     async ordersRemindersToggle(){
