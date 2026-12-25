@@ -1,0 +1,32 @@
+name: Lembrete diario de encomendas por entregar
+
+on:
+  schedule:
+    # 06:00 UTC = 08:00 em Maputo (UTC+2), de segunda a sabado
+    - cron: '0 6 * * 1-6'
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: 'Só mostrar os emails no registo, sem enviar (1 = sim)'
+        required: false
+        default: '0'
+      force:
+        description: 'Ignorar domingo e "já enviado hoje" (1 = sim)'
+        required: false
+        default: '0'
+
+jobs:
+  send:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Enviar lembrete de encomendas por entregar
+        env:
+          BOT_EMAIL: ${{ secrets.BOT_EMAIL }}
+          BOT_PASSWORD: ${{ secrets.BOT_PASSWORD }}
+          GMAIL_USER: ${{ secrets.GMAIL_USER }}
+          GMAIL_APP_PASSWORD: ${{ secrets.GMAIL_APP_PASSWORD }}
+          DRY_RUN: ${{ github.event.inputs.dry_run }}
+          FORCE: ${{ github.event.inputs.force }}
+        run: python3 scripts/send_pending_orders.py
