@@ -1447,8 +1447,8 @@ function(t){t.__bidiEngine__=t.prototype.__bidiEngine__=function(t){var r,n,i,a,
   function secSubscribeRole(role){
     const r = role.role;
     const base = ['vendors','clients','visits','productImages','products','categories','competitors','orders','routes'];
-    if(r==='manager'){ subscribeAll(base.concat(['plans','suppliers','orderUsers','presence','debts'])); secSubscribeDirectory(false); }
-    else if(r==='vendor'){ state.debtsVendorId = role.vendorId || null; subscribeAll(base.concat(['plans','debts'])); }
+    if(r==='manager'){ subscribeAll(base.concat(['plans','suppliers','orderUsers','presence','debts','payments'])); secSubscribeDirectory(false); }
+    else if(r==='vendor'){ state.debtsVendorId = role.vendorId || null; subscribeAll(base.concat(['plans','debts','payments'])); }
     else if(r==='supplier'){
       subscribeAll(base);
       db.doc('suppliers/' + role.supplierId).onSnapshot(snap=>{
@@ -1712,7 +1712,13 @@ function(t){t.__bidiEngine__=t.prototype.__bidiEngine__=function(t){var r,n,i,a,
     }, ()=>{});
     if(want('debts')){
       const dq = state.debtsVendorId ? db.collection('debts').where('vendorId','==',state.debtsVendorId) : db.collection('debts');
-      dq.onSnapshot(snap=>{ state.data.debts = snap.docs.map(d=>({ id:d.id, ...d.data() })); render(); }, ()=>{});
+      dq.onSnapshot(snap=>{ state.data.debtsRaw = snap.docs.map(d=>({ id:d.id, ...d.data() })); recomputeDebts(); render(); }, ()=>{});
+    }
+    if(want('payments')){
+      const pq = state.debtsVendorId ? db.collection('payments').where('vendorId','==',state.debtsVendorId) : db.collection('payments');
+      pq.onSnapshot(snap=>{ state.data.payments = snap.docs.map(d=>({ id:d.id, ...d.data() })).sort((a,b)=> String(b.createdAt||'').localeCompare(String(a.createdAt||''))); recomputeDebts(); render(); }, ()=>{});
+    }
+    if(want('debts')){
       db.doc('settings/debtsMeta').onSnapshot(snap=>{ state.data.debtsMeta = snap.exists ? snap.data() : null; render(); }, ()=>{});
       db.doc('settings/debtsMap').onSnapshot(snap=>{ state.data.debtsMap = snap.exists ? (snap.data().map||{}) : {}; }, ()=>{});
     }
@@ -1808,8 +1814,8 @@ function(t){t.__bidiEngine__=t.prototype.__bidiEngine__=function(t){var r,n,i,a,
     if(state.data.productImages) delete state.data.productImages[key];
     if(state.dbMode==='offline') saveOfflineStore();
   }
-  function resizeImageFile(file, max){
-    max = max || 480;
+  function resizeImageFile(file, max, maxLen){
+    max = max || 480; maxLen = maxLen || 190000;
     return new Promise((resolve, reject)=>{
       const url = URL.createObjectURL(file);
       const img = new Image();
@@ -1822,7 +1828,7 @@ function(t){t.__bidiEngine__=t.prototype.__bidiEngine__=function(t){var r,n,i,a,
           ctx.fillStyle = '#fff'; ctx.fillRect(0,0,w,h);
           ctx.drawImage(img, 0, 0, w, h);
           let q = 0.82, data = cv.toDataURL('image/jpeg', q);
-          while(data.length > 190000 && q > 0.4){ q -= 0.1; data = cv.toDataURL('image/jpeg', q); }
+          while(data.length > maxLen && q > 0.4){ q -= 0.1; data = cv.toDataURL('image/jpeg', q); }
           URL.revokeObjectURL(url);
           resolve(data);
         }catch(e){ URL.revokeObjectURL(url); reject(e); }
@@ -7061,7 +7067,7 @@ function(t){t.__bidiEngine__=t.prototype.__bidiEngine__=function(t){var r,n,i,a,
   }
 
   /* ============ GESTOR: CONTROLO (alertas, metas de vendas, estado da ligação) ============ */
-  const APP_VERSION = 'v70';
+  const APP_VERSION = 'v71';
   function weekdaysBetween(fromStr, toStr){   // dias úteis (seg-sáb) estritamente entre duas datas (exclui ambas)
     let n = 0, d = dateAdd(fromStr, 1);
     while(d < toStr){ const dow = new Date(d + 'T12:00:00').getDay(); if(dow!==0) n++; d = dateAdd(d, 1); }
@@ -7119,6 +7125,12 @@ function(t){t.__bidiEngine__=t.prototype.__bidiEngine__=function(t){var r,n,i,a,
     if(old.length){
       const oldest = old.reduce((a,b)=> String(a.timestamp)<String(b.timestamp)?a:b);
       out.push({ key:'entregas', sev:'bad', title:'Encomendas por entregar há mais de 7 dias', total:old.length, lines:[`${old.length} encomenda(s); a mais antiga é de ${oldest.clientName} (${fmtDM(localDateStr(oldest.timestamp))}, há ${dayDiff(localDateStr(oldest.timestamp), today)} dias)`] });
+    }
+    // 7. pagamentos por validar
+    const pp = (state.data.payments||[]).filter(x=>x.status==='pendente');
+    if(pp.length){
+      const sum = pp.reduce((n,x)=>n+(x.amount||0),0), oldest = pp.reduce((a,b)=> String(a.createdAt)<String(b.createdAt)?a:b);
+      out.push({ key:'pagamentos', sev:'warn', title:'Pagamentos por validar', total:pp.length, lines:[`${pp.length} pagamento(s), ${fmtMT(sum)}; o mais antigo é de ${oldest.clientName} (${fmtDM(localDateStr(oldest.createdAt))}).`] });
     }
     return out;
   }
@@ -7194,6 +7206,7 @@ function(t){t.__bidiEngine__=t.prototype.__bidiEngine__=function(t){var r,n,i,a,
     return `<div class="stack">
       <h2>Controlo</h2>
       ${alertsCardHtml()}
+      ${managerPaymentsCardHtml()}
       ${managerDebtsCardHtml()}
       ${salesTargetsCardHtml()}
       ${connectionCardHtml()}
@@ -7312,10 +7325,14 @@ function(t){t.__bidiEngine__=t.prototype.__bidiEngine__=function(t){var r,n,i,a,
     state.debtImp = { ...imp, busy:true, msg:'A guardar…' }; renderView();
     try{
       const keep = new Set(imp.docs.map(d=>d.id));
-      const old = (state.data.debts||[]).filter(d=>!keep.has(d.id));
+      const old = (state.data.debtsRaw||[]).filter(d=>!keep.has(d.id));
       const jobs = imp.docs.map(d=>()=>db.doc('debts/'+d.id).set(d.data)).concat(old.map(d=>()=>db.doc('debts/'+d.id).delete()));
       for(let i=0;i<jobs.length;i+=10) await Promise.all(jobs.slice(i,i+10).map(f=>f()));
-      await db.doc('settings/debtsMeta').set({ uploadedAt:nowIso(), uploadedBy:actorName(), fileName:imp.fileName, lastSale:imp.lastSale||'', totalDebt:Math.round(imp.total), clients:imp.docs.length, unmatched:imp.unmatched });
+      const upAt = nowIso();
+      if(state.debtAbsorb !== false){
+        for(const pm of (state.data.payments||[]).filter(x=>x.status==='validado' && !x.absorbed)){ try{ const q = { ...pm }; delete q.id; q.absorbed = upAt; await db.doc('payments/'+pm.id).set(q); }catch(e){} }
+      }
+      await db.doc('settings/debtsMeta').set({ uploadedAt:upAt, uploadedBy:actorName(), fileName:imp.fileName, lastSale:imp.lastSale||'', totalDebt:Math.round(imp.total), clients:imp.docs.length, unmatched:imp.unmatched });
       state.debtImp = null; showToast('Extrato publicado.');
     }catch(e){ state.debtImp = { ...imp, busy:false, error:'Não foi possível guardar (' + ((e && e.code) || (e && e.message) || 'erro') + '). Se for "permission-denied", faltam as regras das dívidas.' }; }
     renderView();
@@ -7351,18 +7368,21 @@ function(t){t.__bidiEngine__=t.prototype.__bidiEngine__=function(t){var r,n,i,a,
     return out.sort((a,b)=>b.score-a.score || a.name.localeCompare(b.name));
   }
   async function linkDebtDoc(docId, clientId){
-    const c = clientById(clientId); const d = (state.data.debts||[]).find(x=>x.id===docId);
+    const c = clientById(clientId); const d = (state.data.debtsRaw||[]).find(x=>x.id===docId);
     if(!c || !d) return false;
     const ven = (c.vendorId && vendorById(c.vendorId)) || (d.vendorId && vendorById(d.vendorId)) || null;
     const nd = { ...d }; delete nd.id; nd.clientId = c.id; nd.clientName = c.name; nd.vendorId = ven ? ven.id : null; nd.vendorName = ven ? ven.name : d.vendorName;
-    const existing = (state.data.debts||[]).find(x=>x.id===c.id);
+    const existing = (state.data.debtsRaw||[]).find(x=>x.id===c.id);
     if(existing && existing.id !== docId){   // o cliente já tem dívida (outro nome do Excel): soma
       nd.debt = (existing.debt||0) + (d.debt||0); nd.credits = (existing.credits||0) + (d.credits||0);
       nd.items = (existing.items||[]).concat(d.items||[]).slice(-40); nd.openCount = (existing.openCount||0) + (d.openCount||0);
       nd.oldestSale = [existing.oldestSale, d.oldestSale].filter(Boolean).sort()[0] || ''; nd.firstDue = [existing.firstDue, d.firstDue].filter(Boolean).sort()[0] || '';
     }
     await db.doc('debts/'+c.id).set(nd);
-    if(docId !== c.id) await db.doc('debts/'+docId).delete();
+    if(docId !== c.id){
+      await db.doc('debts/'+docId).delete();
+      for(const pm of (state.data.payments||[]).filter(x=>x.debtId===docId)){ try{ const q = { ...pm }; delete q.id; q.debtId = c.id; q.clientId = c.id; await db.doc('payments/'+pm.id).set(q); }catch(e){} }
+    }
     const map = { ...(state.data.debtsMap||{}) }; if(d.key) map[d.key] = c.id; state.data.debtsMap = map;
     await db.doc('settings/debtsMap').set({ map, updatedAt: nowIso() });
     return true;
@@ -7381,8 +7401,9 @@ function(t){t.__bidiEngine__=t.prototype.__bidiEngine__=function(t){var r,n,i,a,
       <div style="min-width:0; flex:1 1 220px;">
         <div class="client-name">${esc(d.clientName)}</div>
         <div class="client-addr">${d.openCount} fatura(s) em aberto${d.oldestSale ? ' · desde ' + esc(fmtDM(d.oldestSale)) : ''}${showVendor && d.vendorName ? ' · ' + esc(d.vendorName) : ''}</div>
-        <div class="visit-footer" style="margin-top:5px;"><span class="chip status-bad">${esc(fmtMT(d.debt))}</span>${late!=null && late>0 ? `<span class="chip status-warn">${late} dias de atraso</span>` : ''}${!d.clientId ? `<span class="chip status-neutral">Sem cliente associado</span>` : ''}</div>
+        <div class="visit-footer" style="margin-top:5px;"><span class="chip status-bad">${esc(fmtMT(d.debt))}</span>${late!=null && late>0 ? `<span class="chip status-warn">${late} dias de atraso</span>` : ''}${!d.clientId ? `<span class="chip status-neutral">Sem cliente associado</span>` : ''}${d.paidApp>0 ? `<span class="chip status-good">Pago na app: ${esc(fmtMT(d.paidApp))}</span>` : ''}${d.pendingApp>0 ? `<span class="chip status-warn">Por validar: ${esc(fmtMT(d.pendingApp))}</span>` : ''}</div>
         ${open ? debtItemsHtml(d) : ''}
+        ${state.payForm && state.payForm.debtId===d.id ? payFormHtml(d) : ''}
         ${linkable && !d.clientId ? (()=>{
           const cand = debtCandidates(d.xlName || d.clientName), candIds = new Set(cand.map(x=>x.id));
           const sel = (state.debtSel||{})[d.id] || (cand[0] ? cand[0].id : '');
@@ -7391,12 +7412,12 @@ function(t){t.__bidiEngine__=t.prototype.__bidiEngine__=function(t){var r,n,i,a,
           return `<div class="row-wrap" style="gap:6px; margin-top:6px;"><select id="dl_${esc(d.id)}" style="flex:1; min-width:150px;" onchange="App.debtSelect('${esc(d.id)}', this.value)"><option value="">— associar a um cliente —</option>${cand.length ? `<optgroup label="Sugestões">${cand.map(opt).join('')}</optgroup>` : ''}<optgroup label="Todos os clientes">${rest.map(opt).join('')}</optgroup></select><button class="btn btn-secondary btn-sm" onclick="App.debtLink('${esc(d.id)}')">Associar</button></div>`;
         })() : ''}
       </div>
-      <div class="row-wrap" style="gap:6px;"><button class="btn btn-ghost btn-sm" onclick="App.debtToggle('${esc(d.id)}')">${open ? 'Fechar' : 'Detalhe'}</button>${d.clientId ? `<button class="btn btn-secondary btn-sm" onclick="App.startVisitFor('${d.clientId}')">Visitar</button>` : ''}</div>
+      <div class="row-wrap" style="gap:6px;"><button class="btn btn-ghost btn-sm" onclick="App.debtToggle('${esc(d.id)}')">${open ? 'Fechar' : 'Detalhe'}</button>${d.debt>0.5 ? `<button class="btn btn-primary btn-sm" onclick="App.payOpen('${esc(d.id)}')">Lançar pagamento</button>` : ''}${d.clientId ? `<button class="btn btn-secondary btn-sm" onclick="App.startVisitFor('${d.clientId}')">Visitar</button>` : ''}</div>
     </div>`;
   }
   function debtsMetaLine(){
     const m = state.data.debtsMeta; if(!m) return 'Ainda não foi carregado nenhum extrato.';
-    return `Extrato de ${fmtDateTime(m.uploadedAt)}${m.lastSale ? ' · vendas até ' + fmtDM(m.lastSale) + '/' + m.lastSale.slice(0,4) : ''}. Pagamentos feitos depois dessa data só aparecem no próximo carregamento.`;
+    return `Extrato de ${fmtDateTime(m.uploadedAt)}${m.lastSale ? ' · vendas até ' + fmtDM(m.lastSale) + '/' + m.lastSale.slice(0,4) : ''}. Os pagamentos validados na app depois do extrato são abatidos automaticamente ao saldo.`;
   }
   function debtListHtml(shown){
     const q = normKey(state.debtQ||'');
@@ -7425,6 +7446,7 @@ function(t){t.__bidiEngine__=t.prototype.__bidiEngine__=function(t){var r,n,i,a,
         <div class="client-name">Pré-visualização: ${esc(imp.fileName)} (folha "${esc(imp.sheetName)}")</div>
         <div class="hint" style="margin:0;">${imp.docs.length} cliente(s) com dívida · total ${esc(fmtMT(imp.total))} · vendas até ${esc(imp.lastSale ? fmtDM(imp.lastSale)+'/'+imp.lastSale.slice(0,4) : '—')}</div>
         ${imp.unmatched ? `<div class="hint" style="margin:0;">${imp.unmatched} sem cliente igual na app (poderá associá-los depois de publicar).${imp.noVendor ? ' ' + imp.noVendor + ' sem vendedor reconhecido (só o gestor os vê).' : ''}</div>` : ''}
+        ${(()=>{ const n = (state.data.payments||[]).filter(x=>x.status==='validado' && !x.absorbed).length; return n ? `<label class="row-wrap" style="gap:8px; align-items:center;"><input type="checkbox" ${state.debtAbsorb!==false?'checked':''} onchange="App.payAbsorb(this.checked)" /> <span class="hint" style="margin:0;">Os ${n} pagamento(s) validado(s) na app já estão incluídos neste extrato (não abater outra vez)</span></label>` : ''; })()}
         <div class="row-wrap" style="gap:8px;"><button class="btn btn-primary btn-sm" onclick="App.debtPublish()" ${imp.busy?'disabled':''}>Publicar extrato</button><button class="btn btn-ghost btn-sm" onclick="App.debtCancel()">Cancelar</button></div>
       </div>` : ''}
       <div class="hint" style="margin:0;">${esc(debtsMetaLine())}</div>
@@ -7452,12 +7474,152 @@ function(t){t.__bidiEngine__=t.prototype.__bidiEngine__=function(t){var r,n,i,a,
       <div class="hint" style="margin:0;">${esc(debtsMetaLine())}</div>
       ${list.length ? `<div class="statgrid"><div class="stat-tile"><div class="stat-num mono" style="font-size:20px;">${esc(fmtMT(total))}</div><div class="stat-label">Total em dívida (${list.length} clientes)</div></div></div>
       <div class="stack" style="gap:8px;">${list.map(d=>debtCardHtml(d, false, false)).join('')}</div>` : `<div class="empty-state"><p>Sem dívidas registadas para os seus clientes.</p></div>`}
+      ${vendorPaymentsHtml()}
     </div>`;
   }
   function debtChipForClient(clientId){
     const d = debtOf(clientId); if(!d || !(state.session && (state.session.role==='vendor' || state.session.role==='manager'))) return '';
     const late = debtDaysLate(d);
     return `<div class="banner" style="background:var(--status-bad-bg); color:var(--status-bad-fg);">${icon('warn')} Dívida em aberto: ${esc(fmtMT(d.debt))}${late!=null && late>0 ? ' · ' + late + ' dias de atraso' : ''}</div>`;
+  }
+
+  /* ============ PAGAMENTOS DE DÍVIDAS (vendedor lança com comprovativo, gestor valida, abate o saldo) ============ */
+  // payments/{id}: { debtId, clientId, clientName, vendorId, vendorName, amount, method, paidOn, ref, note, noProof, status:'pendente'|'validado'|'rejeitado'|'anulado',
+  //   createdAt, createdBy, validatedAt, validatedBy, validatedAmount, rejectReason, annulledAt, absorbed }   paymentProofs/{id}: { vendorId, data(dataURL jpeg) }
+  const PAY_METHODS = [['transferencia','Transferência bancária'],['mpesa','M-Pesa'],['emola','e-Mola'],['deposito','Depósito bancário'],['numerario','Numerário'],['outro','Outro']];
+  function payMethodLabel(k){ const m = PAY_METHODS.find(x=>x[0]===k); return m ? m[1] : (k||''); }
+  // saldo = extrato (debtsRaw) − pagamentos validados ainda não incluídos num extrato novo
+  function recomputeDebts(){
+    const ap = {}, pe = {};
+    (state.data.payments||[]).forEach(p=>{
+      if(p.status==='validado' && !p.absorbed) ap[p.debtId] = (ap[p.debtId]||0) + (p.validatedAmount!=null ? p.validatedAmount : (p.amount||0));
+      else if(p.status==='pendente') pe[p.debtId] = (pe[p.debtId]||0) + (p.amount||0);
+    });
+    state.data.debts = (state.data.debtsRaw||[]).map(d=>{
+      const a = ap[d.id]||0, q = pe[d.id]||0;
+      return { ...d, debtBase:d.debt, paidApp:a, pendingApp:q, debt: Math.max(0, Math.round(((d.debt||0) - a)*100)/100) };
+    }).filter(d=>d.debt > 0.5 || d.pendingApp > 0);
+  }
+  function payStatusChip(p){
+    const m = { pendente:['status-warn','Por validar'], validado:['status-good','Validado'], rejeitado:['status-bad','Rejeitado'], anulado:['status-neutral','Anulado'] }[p.status] || ['status-neutral', p.status||''];
+    return `<span class="chip ${m[0]}">${m[1]}</span>`;
+  }
+  function payFormHtml(d){
+    const f = state.payForm; if(!f) return '';
+    const methodOpts = PAY_METHODS.map(([k,l])=>`<option value="${k}" ${f.method===k?'selected':''}>${esc(l)}</option>`).join('');
+    const cash = f.method==='numerario', skip = cash && f.noProof;
+    return `<div class="stack" style="gap:8px; width:100%; margin-top:8px; border:1px solid var(--border); border-radius:var(--radius); padding:10px 12px; background:var(--surface-2);">
+      <div class="client-name">Lançar pagamento</div>
+      <div class="hint" style="margin:0;">Dívida atual: ${esc(fmtMT(d.debt))}${d.pendingApp>0 ? ' · já tem ' + esc(fmtMT(d.pendingApp)) + ' por validar' : ''}. ${state.session.role==='manager' ? 'Lançado pelo gestor, fica validado logo.' : 'O gestor valida e o saldo desce automaticamente.'}</div>
+      <div class="field"><label for="payAmt">Valor pago (MT)</label><input id="payAmt" inputmode="decimal" value="${esc(f.amount)}" oninput="App.payFormSet('amount', this.value)" /></div>
+      <div class="field"><label for="payMethod">Forma de pagamento</label><select id="payMethod" onchange="App.payFormSet('method', this.value, true)">${methodOpts}</select></div>
+      <div class="field"><label for="payDate">Data do pagamento</label><input type="date" id="payDate" value="${esc(f.paidOn)}" max="${todayDateStr()}" oninput="App.payFormSet('paidOn', this.value)" /></div>
+      <div class="field"><label for="payRef">Referência / nº da transação (opcional)</label><input id="payRef" value="${esc(f.ref)}" oninput="App.payFormSet('ref', this.value)" /></div>
+      <div class="field"><label for="payNote">Nota (opcional)</label><input id="payNote" value="${esc(f.note)}" oninput="App.payFormSet('note', this.value)" /></div>
+      ${cash ? `<label class="row-wrap" style="gap:8px; align-items:center;"><input type="checkbox" ${f.noProof?'checked':''} onchange="App.payFormSet('noProof', this.checked, true)" /> <span class="hint" style="margin:0;">Numerário sem comprovativo (o gestor decide se valida)</span></label>` : ''}
+      ${skip ? '' : `<div class="field"><label>Comprovativo (foto do talão, transferência ou SMS)</label><input type="file" accept="image/*" onchange="App.payPhoto(this)" /><div id="payPrev" style="margin-top:6px;">${f.proof ? `<img src="${f.proof}" alt="Comprovativo" style="max-width:100%; max-height:240px; border-radius:8px; border:1px solid var(--border);" />` : ''}</div></div>`}
+      ${f.error ? `<div class="banner">${icon('warn')} ${esc(f.error)}</div>` : ''}
+      <div class="row-wrap" style="gap:8px;"><button class="btn btn-primary btn-sm" onclick="App.paySubmit()" ${f.busy?'disabled':''}>${f.busy ? 'A enviar…' : (state.session.role==='manager' ? 'Registar pagamento' : 'Enviar para validação')}</button><button class="btn btn-ghost btn-sm" onclick="App.payClose()">Cancelar</button></div>
+    </div>`;
+  }
+  async function payProofLoad(id){
+    state.payProof = state.payProof || {};
+    if(state.payProof[id]) return;
+    state.payProof[id] = 'loading'; renderView();
+    try{ const snap = await fbGet(db.doc('paymentProofs/'+id)); state.payProof[id] = snap.exists ? (snap.data().data||'none') : 'none'; }
+    catch(e){ state.payProof[id] = 'none'; showToast('Não foi possível abrir o comprovativo.'); }
+    renderView();
+  }
+  function payProofHtml(p){
+    if(p.noProof) return `<div class="hint" style="margin:0;">Sem comprovativo (numerário).</div>`;
+    const v = (state.payProof||{})[p.id];
+    if(v==='loading') return `<div class="hint" style="margin:0;">A abrir comprovativo…</div>`;
+    if(v==='none') return `<div class="hint" style="margin:0;">Comprovativo não disponível.</div>`;
+    if(v) return `<div class="stack" style="gap:4px;"><img src="${v}" alt="Comprovativo" style="max-width:100%; border-radius:8px; border:1px solid var(--border);" /><button class="btn btn-ghost btn-sm" style="align-self:flex-start;" onclick="App.payHideProof('${p.id}')">Fechar comprovativo</button></div>`;
+    return `<button class="btn btn-secondary btn-sm" style="align-self:flex-start;" onclick="App.payShowProof('${p.id}')">Ver comprovativo</button>`;
+  }
+  function payLineHtml(p, mgr){
+    const when = p.paidOn ? fmtDM(p.paidOn) + '/' + p.paidOn.slice(0,4) : '';
+    const val = p.status==='validado' && p.validatedAmount!=null && p.validatedAmount!==p.amount ? ` (validado ${esc(fmtMT(p.validatedAmount))})` : '';
+    return `<div class="stack" style="gap:4px;">
+      <div class="row-wrap" style="gap:8px; align-items:center;"><span class="client-name">${esc(p.clientName||'')}</span>${payStatusChip(p)}<span class="chip status-neutral">${esc(fmtMT(p.amount||0))}</span></div>
+      <div class="hint" style="margin:0;">${esc(payMethodLabel(p.method))}${when ? ' · pago em ' + esc(when) : ''}${mgr && p.vendorName ? ' · ' + esc(p.vendorName) : ''}${p.ref ? ' · ref. ' + esc(p.ref) : ''}${val}</div>
+      ${p.note ? `<div class="hint" style="margin:0;">${esc(p.note)}</div>` : ''}
+      ${p.status==='rejeitado' && p.rejectReason ? `<div class="hint" style="margin:0; color:var(--status-bad-fg);">Motivo: ${esc(p.rejectReason)}</div>` : ''}
+      ${p.status==='validado' && p.validatedAt ? `<div class="hint" style="margin:0;">Validado por ${esc(p.validatedBy||'gestor')} em ${esc(fmtDateTime(p.validatedAt))}${p.absorbed ? ' · já incluído no extrato' : ''}</div>` : ''}
+    </div>`;
+  }
+  function managerPaymentsCardHtml(){
+    const all = state.data.payments||[];
+    const pend = all.filter(p=>p.status==='pendente').sort((a,b)=>String(a.createdAt).localeCompare(String(b.createdAt)));
+    const rest = all.filter(p=>p.status!=='pendente').slice(0,20);
+    return `<div class="card stack" style="gap:10px;">
+      <div class="section-title" style="margin:0;">Pagamentos por validar ${pend.length ? '(' + pend.length + ')' : ''}</div>
+      <div class="hint" style="margin:0;">Os vendedores lançam os pagamentos dos clientes com o comprovativo. Ao aprovar, o valor é abatido ao saldo do cliente. Também pode lançar pagamentos diretamente no cartão do cliente, mais abaixo.</div>
+      ${pend.length ? pend.map(p=>`<div class="stack" style="gap:8px; border:1px solid var(--border); border-radius:var(--radius); padding:10px 12px;">
+        ${payLineHtml(p, true)}
+        ${payProofHtml(p)}
+        <div class="row-wrap" style="gap:8px; align-items:flex-end;">
+          <div class="field" style="margin:0; flex:1 1 130px;"><label for="pvAmt_${p.id}">Valor a validar (MT)</label><input id="pvAmt_${p.id}" inputmode="decimal" value="${esc(String(p.amount).replace('.',','))}" /></div>
+          <button class="btn btn-primary btn-sm" onclick="App.payApprove('${p.id}')" ${state.payBusy===p.id?'disabled':''}>Aprovar</button>
+        </div>
+        <div class="row-wrap" style="gap:8px; align-items:flex-end;">
+          <div class="field" style="margin:0; flex:1 1 160px;"><label for="pvRej_${p.id}">Motivo da rejeição</label><input id="pvRej_${p.id}" placeholder="ex.: comprovativo ilegível" /></div>
+          <button class="btn btn-secondary btn-sm" onclick="App.payReject('${p.id}')" ${state.payBusy===p.id?'disabled':''}>Rejeitar</button>
+        </div>
+      </div>`).join('') : `<div class="empty-state"><p>Sem pagamentos por validar.</p></div>`}
+      ${rest.length ? `<div class="section-title" style="margin:6px 0 0;">Últimos pagamentos</div>
+        ${rest.map(p=>`<div class="stack" style="gap:6px; border-top:1px solid var(--border); padding-top:8px;">
+          ${payLineHtml(p, true)}
+          ${p.status==='validado' || p.status==='rejeitado' ? payProofHtml(p) : ''}
+          ${p.status==='validado' ? (state.payAnnulId===p.id
+            ? `<div class="row-wrap" style="gap:8px; align-items:center;"><span class="hint" style="margin:0;">Anular devolve o valor à dívida do cliente.</span><button class="btn btn-secondary btn-sm" onclick="App.payAnnul('${p.id}')">Confirmar anulação</button><button class="btn btn-ghost btn-sm" onclick="App.payAskAnnul('')">Cancelar</button></div>`
+            : `<button class="btn btn-ghost btn-sm" style="align-self:flex-start;" onclick="App.payAskAnnul('${p.id}')">Anular</button>`) : ''}
+        </div>`).join('')}` : ''}
+    </div>`;
+  }
+  function vendorPaymentsHtml(){
+    const mine = (state.data.payments||[]).slice(0,25);
+    if(!mine.length) return '';
+    return `<div class="card stack" style="gap:10px;">
+      <div class="section-title" style="margin:0;">Os meus pagamentos lançados</div>
+      ${mine.map(p=>`<div class="stack" style="gap:6px; border-top:1px solid var(--border); padding-top:8px;">
+        ${payLineHtml(p, false)}
+        ${p.status!=='anulado' ? payProofHtml(p) : ''}
+        ${p.status==='pendente' || p.status==='rejeitado' ? (state.payDelId===p.id
+          ? `<div class="row-wrap" style="gap:8px; align-items:center;"><span class="hint" style="margin:0;">Remover este lançamento?</span><button class="btn btn-secondary btn-sm" onclick="App.payRemove('${p.id}')">Remover</button><button class="btn btn-ghost btn-sm" onclick="App.payAskRemove('')">Cancelar</button></div>`
+          : `<button class="btn btn-ghost btn-sm" style="align-self:flex-start;" onclick="App.payAskRemove('${p.id}')">Remover</button>`) : ''}
+      </div>`).join('')}
+    </div>`;
+  }
+  async function paySubmitForm(){
+    const f = state.payForm; if(!f || f.busy) return;
+    const d = (state.data.debts||[]).find(x=>x.id===f.debtId); if(!d){ f.error = 'Dívida não encontrada.'; renderView(); return; }
+    const amount = numPrice(f.amount), isMgr = state.session.role==='manager';
+    const skip = f.method==='numerario' && f.noProof;
+    if(!amount){ f.error = 'Indique o valor pago.'; renderView(); return; }
+    if(amount > d.debt + 0.5){ f.error = 'O valor é maior do que a dívida (' + fmtMT(d.debt) + ').'; renderView(); return; }
+    if(!f.paidOn){ f.error = 'Indique a data do pagamento.'; renderView(); return; }
+    if(!skip && !f.proof){ f.error = 'Anexe a foto do comprovativo.'; renderView(); return; }
+    f.busy = true; f.error = ''; renderView();
+    const id = uid(), now = nowIso();
+    const vid = isMgr ? (d.vendorId || '') : state.session.vendorId;
+    const p = { debtId:d.id, clientId:d.clientId||'', clientName:d.clientName||'', vendorId:vid||'', vendorName:(vid && vendorById(vid)?.name) || d.vendorName || '', amount, method:f.method, paidOn:f.paidOn,
+      ref:(f.ref||'').trim(), note:(f.note||'').trim(), noProof:!!skip, status: isMgr ? 'validado' : 'pendente', createdAt:now, createdBy:actorName() };
+    if(isMgr){ p.validatedAt = now; p.validatedBy = actorName(); p.validatedAmount = amount; }
+    try{
+      if(!skip) await db.doc('paymentProofs/'+id).set({ vendorId:p.vendorId, paymentId:id, data:f.proof, createdAt:now });
+      await db.doc('payments/'+id).set(p);
+      state.payForm = null; showToast(isMgr ? 'Pagamento registado e abatido ao saldo.' : 'Pagamento enviado para validação.');
+    }catch(e){ f.busy = false; f.error = 'Não foi possível enviar (' + ((e && e.code) || (e && e.message) || 'erro') + '). Se for "permission-denied", faltam as regras dos pagamentos.'; }
+    renderView();
+  }
+  async function payChange(id, patch, okMsg){
+    const p = (state.data.payments||[]).find(x=>x.id===id); if(!p) return;
+    state.payBusy = id; renderView();
+    try{ const q = { ...p, ...patch }; delete q.id; await db.doc('payments/'+id).set(q); if(okMsg) showToast(okMsg); }
+    catch(e){ showToast('Não foi possível guardar (' + ((e && e.code) || 'erro') + ').'); }
+    state.payBusy = null; renderView();
   }
   function viewManagerDashboard(){
     const visits = state.data.visits;
@@ -10941,6 +11103,45 @@ function(t){t.__bidiEngine__=t.prototype.__bidiEngine__=function(t){var r,n,i,a,
     moToggleNew(){ state.moNewOpen = !state.moNewOpen; state.moEditId = null; renderView(); },
     moToggleEdit(id){ state.moEditId = state.moEditId===id ? null : id; state.moDelId = null; renderView(); },
     moAskDel(id){ state.moDelId = state.moDelId===id ? null : id; renderView(); },
+    payOpen(debtId){
+      if(state.payForm && state.payForm.debtId===debtId){ state.payForm = null; renderView(); return; }
+      const d = (state.data.debts||[]).find(x=>x.id===debtId);
+      state.payForm = { debtId, amount: d ? String(d.debt).replace('.',',') : '', method:'transferencia', paidOn: todayDateStr(), ref:'', note:'', noProof:false, proof:'', error:'', busy:false };
+      renderView();
+    },
+    payClose(){ state.payForm = null; renderView(); },
+    payFormSet(k, v, rerender){ if(!state.payForm) return; state.payForm[k] = v; if(k==='method' && v!=='numerario') state.payForm.noProof = false; if(rerender) renderView(); },
+    async payPhoto(input){
+      const f = input.files && input.files[0]; if(!f || !state.payForm) return;
+      const prev = document.getElementById('payPrev'); if(prev) prev.innerHTML = '<div class="hint" style="margin:0;">A preparar a foto…</div>';
+      try{ state.payForm.proof = await resizeImageFile(f, 1280, 420000); state.payForm.error = ''; }
+      catch(e){ state.payForm.proof = ''; state.payForm.error = 'Não foi possível ler a foto.'; }
+      renderView();
+    },
+    paySubmit(){ paySubmitForm(); },
+    payShowProof(id){ payProofLoad(id); },
+    payHideProof(id){ if(state.payProof) delete state.payProof[id]; renderView(); },
+    payApprove(id){
+      const p = (state.data.payments||[]).find(x=>x.id===id); if(!p) return;
+      const amt = numPrice(document.getElementById('pvAmt_'+id)?.value);
+      if(!amt){ showToast('Indique o valor a validar.'); return; }
+      payChange(id, { status:'validado', validatedAt:nowIso(), validatedBy:actorName(), validatedAmount:amt, rejectReason:'' }, 'Pagamento validado. Saldo atualizado.');
+    },
+    payReject(id){
+      const why = (document.getElementById('pvRej_'+id)?.value || '').trim();
+      if(!why){ showToast('Escreva o motivo da rejeição.'); return; }
+      payChange(id, { status:'rejeitado', validatedAt:nowIso(), validatedBy:actorName(), rejectReason:why }, 'Pagamento rejeitado.');
+    },
+    payAskAnnul(id){ state.payAnnulId = id || null; renderView(); },
+    payAnnul(id){ state.payAnnulId = null; payChange(id, { status:'anulado', annulledAt:nowIso(), annulledBy:actorName() }, 'Pagamento anulado. O valor voltou à dívida.'); },
+    payAskRemove(id){ state.payDelId = id || null; renderView(); },
+    async payRemove(id){
+      state.payDelId = null;
+      try{ await db.doc('payments/'+id).delete(); try{ await db.doc('paymentProofs/'+id).delete(); }catch(e){} showToast('Lançamento removido.'); }
+      catch(e){ showToast('Não foi possível remover (' + ((e && e.code) || 'erro') + ').'); }
+      renderView();
+    },
+    payAbsorb(v){ state.debtAbsorb = !!v; },
     debtFile(input){ const f = input.files && input.files[0]; input.value = ''; if(f) importDebtsFile(f); },
     debtPublish(){ publishDebts(); },
     debtCancel(){ state.debtImp = null; renderView(); },
