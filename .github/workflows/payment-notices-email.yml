@@ -1,0 +1,36 @@
+name: Aviso de pagamentos validados ou rejeitados
+
+on:
+  schedule:
+    # de 30 em 30 minutos, 05:00-17:59 UTC = 07:00-19:59 em Maputo (o script filtra o horario exato), segunda a sabado
+    - cron: '*/30 5-17 * * 1-6'
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: 'Só mostrar os emails no registo, sem enviar (1 = sim)'
+        required: false
+        default: '0'
+      force:
+        description: 'Ignorar horário e, se for a primeira vez, usar as últimas 24 h (1 = sim)'
+        required: false
+        default: '0'
+
+concurrency:
+  group: payment-notices
+  cancel-in-progress: false
+
+jobs:
+  send:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - name: Avisar vendedores de pagamentos validados ou rejeitados
+        env:
+          BOT_EMAIL: ${{ secrets.BOT_EMAIL }}
+          BOT_PASSWORD: ${{ secrets.BOT_PASSWORD }}
+          GMAIL_USER: ${{ secrets.GMAIL_USER }}
+          GMAIL_APP_PASSWORD: ${{ secrets.GMAIL_APP_PASSWORD }}
+          DRY_RUN: ${{ github.event.inputs.dry_run }}
+          FORCE: ${{ github.event.inputs.force }}
+        run: python3 scripts/send_payment_notices.py
