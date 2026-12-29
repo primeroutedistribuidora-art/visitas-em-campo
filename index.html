@@ -7067,7 +7067,7 @@ function(t){t.__bidiEngine__=t.prototype.__bidiEngine__=function(t){var r,n,i,a,
   }
 
   /* ============ GESTOR: CONTROLO (alertas, metas de vendas, estado da ligação) ============ */
-  const APP_VERSION = 'v71';
+  const APP_VERSION = 'v72';
   function weekdaysBetween(fromStr, toStr){   // dias úteis (seg-sáb) estritamente entre duas datas (exclui ambas)
     let n = 0, d = dateAdd(fromStr, 1);
     while(d < toStr){ const dow = new Date(d + 'T12:00:00').getDay(); if(dow!==0) n++; d = dateAdd(d, 1); }
@@ -7572,10 +7572,13 @@ function(t){t.__bidiEngine__=t.prototype.__bidiEngine__=function(t){var r,n,i,a,
         ${rest.map(p=>`<div class="stack" style="gap:6px; border-top:1px solid var(--border); padding-top:8px;">
           ${payLineHtml(p, true)}
           ${p.status==='validado' || p.status==='rejeitado' ? payProofHtml(p) : ''}
+          ${p.status==='validado' || p.status==='rejeitado' ? `<div class="row-wrap" style="gap:8px; align-items:center;"><button class="btn btn-secondary btn-sm" onclick="App.payWa('${p.id}')">${icon('share')} Avisar vendedor (WhatsApp)</button>${p.waSentAt ? `<span class="hint" style="margin:0;">WhatsApp aberto em ${esc(fmtDateTime(p.waSentAt))}</span>` : ''}${!(vendorById(p.vendorId)||{}).phone ? `<span class="hint" style="margin:0;">Sem telemóvel do vendedor: escolha o contacto no WhatsApp.</span>` : ''}</div>` : ''}
           ${p.status==='validado' ? (state.payAnnulId===p.id
             ? `<div class="row-wrap" style="gap:8px; align-items:center;"><span class="hint" style="margin:0;">Anular devolve o valor à dívida do cliente.</span><button class="btn btn-secondary btn-sm" onclick="App.payAnnul('${p.id}')">Confirmar anulação</button><button class="btn btn-ghost btn-sm" onclick="App.payAskAnnul('')">Cancelar</button></div>`
             : `<button class="btn btn-ghost btn-sm" style="align-self:flex-start;" onclick="App.payAskAnnul('${p.id}')">Anular</button>`) : ''}
         </div>`).join('')}` : ''}
+      <div class="hint" style="margin:0;">Os vendedores com email (Vendedores > Editar) recebem um aviso automático, em cerca de 30 minutos, quando valida ou rejeita um pagamento. O botão de WhatsApp envia o aviso na hora.</div>
+      ${all.length ? payExportHtml(true) : ''}
     </div>`;
   }
   function vendorPaymentsHtml(){
@@ -7590,6 +7593,66 @@ function(t){t.__bidiEngine__=t.prototype.__bidiEngine__=function(t){var r,n,i,a,
           ? `<div class="row-wrap" style="gap:8px; align-items:center;"><span class="hint" style="margin:0;">Remover este lançamento?</span><button class="btn btn-secondary btn-sm" onclick="App.payRemove('${p.id}')">Remover</button><button class="btn btn-ghost btn-sm" onclick="App.payAskRemove('')">Cancelar</button></div>`
           : `<button class="btn btn-ghost btn-sm" style="align-self:flex-start;" onclick="App.payAskRemove('${p.id}')">Remover</button>`) : ''}
       </div>`).join('')}
+      ${payExportHtml(false)}
+    </div>`;
+  }
+
+  /* ----- exportar pagamentos (Excel) e aviso por WhatsApp ----- */
+  function payFiltered(){
+    const f = state.payEx || {};
+    return (state.data.payments||[]).filter(p=>
+      (!f.from || (p.paidOn||'') >= f.from) && (!f.to || (p.paidOn||'') <= f.to) &&
+      (!f.status || p.status===f.status) && (!f.vendor || p.vendorId===f.vendor));
+  }
+  function buildPaymentsXlsx(list){
+    const H = a=>a.map(v=>({ v, s:'head' })), M = n=>({ v:Math.round(n*100)/100, s:'money' }), I = n=>({ v:n, s:'int' });
+    const valOf = p=> p.validatedAmount!=null ? p.validatedAmount : (p.amount||0);
+    const sorted = list.slice().sort((a,b)=> String(b.paidOn||'').localeCompare(String(a.paidOn||'')) || String(b.createdAt||'').localeCompare(String(a.createdAt||'')));
+    const STAT = { pendente:'Por validar', validado:'Validado', rejeitado:'Rejeitado', anulado:'Anulado' };
+    const rows = [H(['Data do pagamento','Cliente','Vendedor','Valor lançado (MT)','Valor validado (MT)','Forma de pagamento','Referência','Nota','Estado','Motivo da rejeição','Lançado em','Lançado por','Validado em','Validado por','Comprovativo'])];
+    sorted.forEach(p=>rows.push([
+      p.paidOn ? fmtDateOnly(p.paidOn) : '', p.clientName||'', p.vendorName||'', M(p.amount||0), p.status==='validado' ? M(valOf(p)) : '', payMethodLabel(p.method), p.ref||'', p.note||'',
+      STAT[p.status]||p.status||'', p.rejectReason||'', p.createdAt ? fmtDateTime(p.createdAt) : '', p.createdBy||'', p.validatedAt ? fmtDateTime(p.validatedAt) : '', p.validatedBy||'', p.noProof ? 'Sem comprovativo' : 'Sim'
+    ]));
+    const tot = sorted.filter(p=>p.status==='validado').reduce((n,p)=>n+valOf(p),0);
+    rows.push([], [{ v:'Total validado', s:'bold' }, '', '', '', M(tot)]);
+    const byV = {}, byC = {};
+    sorted.forEach(p=>{
+      const v = byV[p.vendorName||'Sem vendedor'] = byV[p.vendorName||'Sem vendedor'] || { n:0, val:0, pend:0, rej:0 };
+      v.n++; if(p.status==='validado') v.val += valOf(p); else if(p.status==='pendente') v.pend += (p.amount||0); else if(p.status==='rejeitado') v.rej++;
+      if(p.status==='validado'){ const k = (p.clientName||'') + '|' + (p.vendorName||''); const c = byC[k] = byC[k] || { name:p.clientName||'', vendor:p.vendorName||'', n:0, val:0 }; c.n++; c.val += valOf(p); }
+    });
+    const vRows = [H(['Vendedor','Pagamentos lançados','Validado (MT)','Por validar (MT)','Rejeitados'])].concat(Object.entries(byV).sort((a,b)=>b[1].val-a[1].val).map(([k,v])=>[k, I(v.n), M(v.val), M(v.pend), I(v.rej)]));
+    const cRows = [H(['Cliente','Vendedor','Pagamentos validados','Total validado (MT)'])].concat(Object.values(byC).sort((a,b)=>b.val-a.val).map(c=>[c.name, c.vendor, I(c.n), M(c.val)]));
+    return buildXlsx([
+      { name:'Pagamentos', freeze:1, widths:[14,30,18,16,16,20,18,26,13,26,17,16,17,16,16], rows },
+      { name:'Resumo por vendedor', freeze:1, widths:[22,18,16,16,12], rows:vRows },
+      { name:'Resumo por cliente', freeze:1, widths:[32,20,18,18], rows:cRows },
+    ]);
+  }
+  function payWaText(p){
+    const V = vendorById(p.vendorId), first = String((V && V.name) || p.vendorName || '').split(' ')[0];
+    const when = p.paidOn ? ' de ' + fmtDM(p.paidOn) + '/' + p.paidOn.slice(0,4) : '';
+    const base = `o pagamento de ${fmtMT(p.amount||0)} do cliente ${p.clientName} (${payMethodLabel(p.method)}${when})`;
+    if(p.status==='validado'){
+      const diff = p.validatedAmount!=null && Math.abs(p.validatedAmount - (p.amount||0)) > 0.005 ? ` O valor validado foi ${fmtMT(p.validatedAmount)}.` : '';
+      return `Olá ${first}, ${base} foi validado e já foi abatido ao saldo do cliente.${diff} Obrigado!`;
+    }
+    return `Olá ${first}, ${base} foi rejeitado.${p.rejectReason ? ' Motivo: ' + p.rejectReason + '.' : ''} Por favor lance de novo na app (Dívidas > Lançar pagamento) com o comprovativo correto.`;
+  }
+  function payExportHtml(isMgr){
+    const f = state.payEx || {}, n = payFiltered().length;
+    return `<div class="stack" style="gap:8px; border-top:1px solid var(--border); padding-top:10px;">
+      <div class="section-title" style="margin:0;">Exportar pagamentos (Excel)</div>
+      <div class="row-wrap" style="gap:8px;">
+        <div class="field" style="margin:0; flex:1 1 130px;"><label for="payExFrom">Pago desde</label><input type="date" id="payExFrom" value="${esc(f.from||'')}" onchange="App.payExSet('from', this.value)" /></div>
+        <div class="field" style="margin:0; flex:1 1 130px;"><label for="payExTo">Pago até</label><input type="date" id="payExTo" value="${esc(f.to||'')}" onchange="App.payExSet('to', this.value)" /></div>
+      </div>
+      <div class="row-wrap" style="gap:8px;">
+        <div class="field" style="margin:0; flex:1 1 130px;"><label for="payExStatus">Estado</label><select id="payExStatus" onchange="App.payExSet('status', this.value)"><option value="">Todos</option>${[['pendente','Por validar'],['validado','Validado'],['rejeitado','Rejeitado'],['anulado','Anulado']].map(([k,l])=>`<option value="${k}" ${f.status===k?'selected':''}>${l}</option>`).join('')}</select></div>
+        ${isMgr ? `<div class="field" style="margin:0; flex:1 1 130px;"><label for="payExVendor">Vendedor</label><select id="payExVendor" onchange="App.payExSet('vendor', this.value)"><option value="">Todos</option>${state.data.vendors.map(v=>`<option value="${v.id}" ${f.vendor===v.id?'selected':''}>${esc(v.name)}</option>`).join('')}</select></div>` : ''}
+      </div>
+      <button class="btn btn-secondary btn-sm" style="align-self:flex-start;" onclick="App.payExport()" ${n?'':'disabled'}>Exportar ${n} pagamento(s)</button>
     </div>`;
   }
   async function paySubmitForm(){
@@ -11142,6 +11205,20 @@ function(t){t.__bidiEngine__=t.prototype.__bidiEngine__=function(t){var r,n,i,a,
       renderView();
     },
     payAbsorb(v){ state.debtAbsorb = !!v; },
+    payExSet(k, v){ state.payEx = { ...(state.payEx||{}), [k]: v }; renderView(); },
+    async payExport(){
+      const list = payFiltered(); if(!list.length){ showToast('Não há pagamentos para exportar.'); return; }
+      try{
+        const r = await saveBlobToUser(buildPaymentsXlsx(list), `pagamentos-${todayDateStr()}.xlsx`);
+        showToast(r==='saved' ? `Excel com ${list.length} pagamento(s) pronto.` : r==='declined' ? 'Download cancelado.' : 'Não foi possível guardar o ficheiro neste dispositivo.');
+      }catch(e){ showToast('Erro ao gerar o Excel.'); }
+    },
+    payWa(id){
+      const p = (state.data.payments||[]).find(x=>x.id===id); if(!p) return;
+      const V = vendorById(p.vendorId), phone = normPhoneMz((V && V.phone) || '');
+      window.open('https://wa.me/' + phone + '?text=' + encodeURIComponent(payWaText(p)), '_blank', 'noopener');
+      payChange(id, { waSentAt: nowIso() }, '');
+    },
     debtFile(input){ const f = input.files && input.files[0]; input.value = ''; if(f) importDebtsFile(f); },
     debtPublish(){ publishDebts(); },
     debtCancel(){ state.debtImp = null; renderView(); },
